@@ -13,7 +13,7 @@ A desktop app that maps a person's Discord friends: who among them know each oth
 | `src/scene.rs` | a graph plus its active grouping: group names, stable group colors, avatars |
 | `src/graph_view.rs` | the canvas: painting, camera, pan, zoom, drag, hover card |
 | `src/workspace.rs` | the window: title bar search, legend, inspector, status bar; owns selection, search and hidden groups |
-| `src/collect.rs` | collection status and the setup steps |
+| `src/collect.rs` | collection progress and listener errors, shown in the status bar and the empty state |
 | `src/ingest.rs` | the local HTTP endpoint the plugin posts to |
 | `src/storage.rs` | the saved snapshot and preferences |
 | `plugin/dischound/` | the Vencord user plugin (`index.tsx` in the renderer, `native.ts` in the main process) |
@@ -51,7 +51,8 @@ Before every commit: `cargo fmt`, clippy with no warnings, `cargo test`, and `bu
 
 ## Messages and strings
 
-- Interface copy follows the GPUI Kit design guides: sentence case, short labels that name the result (`Collect…`, `Fit everyone in view`), an ellipsis (`…`) on commands that open a dialog, complete sentences with a period in explanations and errors, no exclamation marks, no internal jargon.
+- Interface copy follows the GPUI Kit design guides: sentence case, short labels that name the result (`Fit everyone in view`, `Plugin setup`), an ellipsis (`…`) on commands that open a dialog, complete sentences with a period in explanations and errors, no exclamation marks, no internal jargon.
+- Empty and waiting states stay calm and short: what is missing and one way to get it. No numbered instructions, ports or technical detail in the window; setup belongs in `plugin/README.md`.
 - Errors (`anyhow` context, `eprintln!`): lowercase first word, no trailing period, `could not <verb>`, never `failed to`; printed as one chain with `{error:#}` and prefixed `dischound: `.
 - Plugin text follows the same interface rules (`Collecting friend 3 of 120…`, `Stopped after 3 of 120 friends.`).
 

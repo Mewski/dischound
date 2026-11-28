@@ -15,8 +15,7 @@ import { GuildStore, RelationshipStore, RestAPI, showToast, useEffect, UserStore
 const Native = VencordNative.pluginHelpers.Dischound as PluginNative<typeof import("./native")>;
 const logger = new Logger("Dischound");
 
-/** Send the accumulated data after this many friends. */
-const SEND_EVERY = 5;
+const FRIENDS_PER_SEND = 5;
 
 interface GraphNode {
     id: string;
@@ -35,7 +34,6 @@ interface GraphServer {
 interface Payload {
     nodes: GraphNode[];
     servers: Record<string, GraphServer>;
-    /** `stopped` is set when a run ends before every friend was collected. */
     progress: { done: number; total: number; stopped?: boolean; };
 }
 
@@ -43,8 +41,7 @@ interface Run {
     cancelled: boolean;
     done: number;
     total: number;
-    /** Ends the current pause early so a stop takes effect immediately. */
-    wake: (() => void) | null;
+    endPause: (() => void) | null;
 }
 
 let activeRun: Run | null = null;
@@ -64,11 +61,11 @@ function pause(run: Run, ms: number): Promise<void> {
     const { promise, resolve } = Promise.withResolvers<void>();
     const finish = () => {
         clearTimeout(timer);
-        run.wake = null;
+        run.endPause = null;
         resolve();
     };
     const timer = setTimeout(finish, ms);
-    run.wake = finish;
+    run.endPause = finish;
     return promise;
 }
 
@@ -89,14 +86,12 @@ function collectServers(): Record<string, GraphServer> {
     return servers;
 }
 
-/** The parts of Discord's `/users/{id}/profile` response that are used here. */
 interface ProfileResponse {
     user?: { username?: string; global_name?: string | null; avatar?: string | null; };
     mutual_friends?: { id: string; }[];
     mutual_guilds?: { id: string; nick?: string | null; }[];
 }
 
-/** Shape of the error Discord's REST client rejects with. */
 interface RestError {
     status?: number;
     body?: { retry_after?: number; };
@@ -144,7 +139,7 @@ async function collectFriendGraph() {
         return;
     }
 
-    const run: Run = { cancelled: false, done: 0, total: friendIds.length, wake: null };
+    const run: Run = { cancelled: false, done: 0, total: friendIds.length, endPause: null };
     activeRun = run;
     notifyStatus();
 
@@ -155,7 +150,6 @@ async function collectFriendGraph() {
     };
 
     try {
-        // Fails fast if the Dischound app is not running, before any profile requests are made.
         await send(payload);
         showToast({ text: `Sending ${run.total} friends to Dischound…` });
 
@@ -186,7 +180,7 @@ async function collectFriendGraph() {
             payload.progress = { done: run.done, total: run.total };
             notifyStatus();
 
-            if (run.done === run.total || run.done % SEND_EVERY === 0)
+            if (run.done === run.total || run.done % FRIENDS_PER_SEND === 0)
                 await send(payload);
 
             const quarter = Math.floor(run.done * 4 / run.total);
@@ -202,10 +196,9 @@ async function collectFriendGraph() {
             showToast({ text: `Sent ${run.total} friends to Dischound.`, variant: "success" });
         }
     } catch (e) {
-        logger.error("Collecting the friend graph failed", e);
+        logger.error("Could not collect the friend graph", e);
         showToast({ text: `Collecting failed: ${e instanceof Error ? e.message : String(e)}`, variant: "critical" });
     } finally {
-        // Let the app know this run is over so it stops showing progress.
         if (run.done < run.total) {
             payload.progress = { done: run.done, total: run.total, stopped: true };
             await send(payload).catch(e => logger.warn("Could not report the stopped run", e));
@@ -221,7 +214,7 @@ function stopCollecting() {
         return;
     }
     activeRun.cancelled = true;
-    activeRun.wake?.();
+    activeRun.endPause?.();
     notifyStatus();
 }
 
@@ -278,7 +271,7 @@ export default definePlugin({
     stop() {
         if (activeRun) {
             activeRun.cancelled = true;
-            activeRun.wake?.();
+            activeRun.endPause?.();
         }
     }
 });

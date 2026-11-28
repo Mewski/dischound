@@ -25,7 +25,9 @@ const USER_AGENT: &str = concat!("Dischound/", env!("CARGO_PKG_VERSION"));
 fn main() {
     let saved = storage::load();
     let (snapshot_sender, snapshot_receiver) = async_channel::unbounded();
-    let listener = ingest::listen(snapshot_sender).map_err(SharedString::from);
+    let listener_error = ingest::listen(snapshot_sender)
+        .err()
+        .map(SharedString::from);
 
     application().with_assets(Assets).run(move |cx| {
         init(cx);
@@ -67,7 +69,7 @@ fn main() {
             ..TitleBar::window_options()
         };
         let opened = open_window(options, cx, move |window, cx| {
-            cx.new(|cx| Workspace::new(saved, listener, snapshot_receiver, window, cx))
+            cx.new(|cx| Workspace::new(saved, listener_error, snapshot_receiver, window, cx))
         });
         if let Err(error) = opened {
             eprintln!("dischound: could not open the window: {error:#}");

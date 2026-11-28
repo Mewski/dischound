@@ -1,6 +1,5 @@
 use std::{
     collections::HashSet,
-    net::SocketAddr,
     rc::Rc,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -11,10 +10,11 @@ use gpui_kit::{
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, actions,
     component::{
         ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, Theme, ThemeMode,
-        TitleBar, WindowExt as _,
+        TitleBar,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputEvent, InputState},
+        link::Link,
         list::ListItem,
         scroll::ScrollableElement as _,
         status_bar::StatusBar,
@@ -23,11 +23,11 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px, relative,
+    relative,
 };
 
 use crate::{
-    collect::{CollectStatus, CollectStatusLine, CollectView},
+    collect::{CollectStatus, CollectStatusLine, PLUGIN_GUIDE_URL},
     graph::{FriendGraph, Grouping, Snapshot},
     graph_view::{GraphEvent, GraphView, Highlight, count_label},
     scene::{Scene, avatar},
@@ -55,7 +55,6 @@ pub struct Workspace {
     status: CollectStatus,
     search: Entity<InputState>,
     graph_view: Entity<GraphView>,
-    collect_view: Entity<CollectView>,
     _subscriptions: Vec<Subscription>,
     _ingest: Task<()>,
     pending_save: Option<Task<()>>,
@@ -64,7 +63,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(
         saved: Saved,
-        listener: Result<SocketAddr, SharedString>,
+        listener_error: Option<SharedString>,
         snapshots: async_channel::Receiver<Snapshot>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -72,10 +71,9 @@ impl Workspace {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a friend"));
         let graph_view = cx.new(GraphView::new);
         let status = CollectStatus {
-            listener,
+            listener_error,
             progress: None,
         };
-        let collect_view = cx.new(|_| CollectView::new(status.clone()));
 
         let subscriptions = vec![
             cx.subscribe(&search, |this, _, event, cx| match event {
@@ -117,7 +115,6 @@ impl Workspace {
             status,
             search,
             graph_view,
-            collect_view,
             _subscriptions: subscriptions,
             _ingest: ingest_task,
             pending_save: None,
@@ -130,8 +127,6 @@ impl Workspace {
 
     fn receive(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         self.status.progress = snapshot.progress;
-        self.collect_view
-            .update(cx, |view, cx| view.set_status(self.status.clone(), cx));
         let has_friends = !snapshot.nodes.is_empty();
         if has_friends {
             self.collected_at = SystemTime::now()
@@ -289,16 +284,6 @@ impl Workspace {
         self.search
             .update(cx, |search, cx| search.focus(window, cx));
     }
-
-    fn open_collect_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = self.collect_view.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .title("Collect friend graph")
-                .w(px(440.))
-                .child(view.clone())
-        });
-    }
 }
 
 impl Render for Workspace {
@@ -357,36 +342,18 @@ impl Workspace {
             )
             .when(has_data, |this| this.child(self.render_search(cx)))
             .child(
-                h_flex()
-                    .gap_1()
-                    .pr_2()
-                    .occlude()
-                    .when(has_data, |this| {
-                        this.child(
-                            Button::new("collect")
-                                .ghost()
-                                .small()
-                                .icon(IconName::RefreshCw)
-                                .label("Collect…")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_collect_dialog(window, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("toggle-theme")
-                            .ghost()
-                            .small()
-                            .icon(if dark { IconName::Sun } else { IconName::Moon })
-                            .tooltip(if dark {
-                                "Use light theme"
-                            } else {
-                                "Use dark theme"
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)),
-                            ),
-                    ),
+                h_flex().gap_1().pr_2().occlude().child(
+                    Button::new("toggle-theme")
+                        .ghost()
+                        .small()
+                        .icon(if dark { IconName::Sun } else { IconName::Moon })
+                        .tooltip(if dark {
+                            "Use light theme"
+                        } else {
+                            "Use dark theme"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
+                ),
             )
     }
 
@@ -410,28 +377,41 @@ impl Workspace {
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
         v_flex()
             .flex_1()
             .items_center()
             .justify_center()
+            .gap_4()
             .p_8()
+            .child(Icon::new(IconName::Network).size_8().text_color(muted))
             .child(
                 v_flex()
-                    .w_96()
-                    .gap_6()
+                    .items_center()
+                    .gap_1()
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_xl().font_semibold().child("See how your friends know each other"))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Dischound maps your Discord friends, who they know among each other, and the servers you share."),
-                            ),
+                        div()
+                            .text_base()
+                            .font_semibold()
+                            .child("No friend graph yet"),
                     )
-                    .child(self.collect_view.clone()),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Collect one with the Dischound plugin for Vesktop."),
+                    ),
             )
+            .child(
+                div().text_sm().child(
+                    Link::new("plugin-guide")
+                        .href(PLUGIN_GUIDE_URL)
+                        .child("Plugin setup"),
+                ),
+            )
+            .when(self.status.is_notable(), |this| {
+                this.child(CollectStatusLine::new(self.status.clone()))
+            })
     }
 
     fn render_legend(&self, scene: &Scene, cx: &mut Context<Self>) -> impl IntoElement {

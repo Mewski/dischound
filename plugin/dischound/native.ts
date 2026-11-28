@@ -8,14 +8,12 @@ import { IpcMainInvokeEvent } from "electron";
 
 export type SendResult = { ok: true; } | { ok: false; error: string; };
 
-function describeError(e: unknown): string {
+function describeFetchFailure(e: unknown): string {
     if (!(e instanceof Error)) return String(e);
-    // Node's fetch reports connection failures as "fetch failed" with the real reason in `cause`.
-    const cause = e.cause as { code?: string; message?: string; } | undefined;
-    return cause?.code ?? cause?.message ?? e.message;
+    const underlyingCause = e.cause as { code?: string; message?: string; } | undefined;
+    return underlyingCause?.code ?? underlyingCause?.message ?? e.message;
 }
 
-// Runs in the main process, so the request is not subject to Discord's CSP or CORS rules.
 export async function sendGraph(_: IpcMainInvokeEvent, port: number, json: string): Promise<SendResult> {
     if (!Number.isInteger(port) || port < 1 || port > 65535)
         return { ok: false, error: `Invalid port: ${port}` };
@@ -33,6 +31,6 @@ export async function sendGraph(_: IpcMainInvokeEvent, port: number, json: strin
 
         return { ok: true };
     } catch (e) {
-        return { ok: false, error: `Could not reach Dischound on port ${port} (${describeError(e)})` };
+        return { ok: false, error: `Could not reach Dischound on port ${port} (${describeFetchFailure(e)})` };
     }
 }
