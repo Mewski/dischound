@@ -1,6 +1,1 @@
-node_modules/
-.svelte-kit/
-build/
-dist/
-bun.lock
-.DS_Store
+/target
