@@ -1,8 +1,3 @@
-//! The main window: the graph fills it, with search in the title bar, a
-//! legend for the grouping, an inspector for the selected person, and a
-//! status bar. Owns the data, selection, search, and hidden groups; the
-//! graph view only renders what it is given.
-
 use std::{
     collections::HashSet,
     net::SocketAddr,
@@ -12,6 +7,8 @@ use std::{
 };
 
 use gpui_kit::{
+    App, AppContext as _, Context, Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, actions,
     component::{
         ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, Theme, ThemeMode,
         TitleBar, WindowExt as _,
@@ -24,8 +21,9 @@ use gpui_kit::{
         tab::{Tab, TabBar},
         v_flex,
     },
+    div,
     prelude::FluentBuilder as _,
-    *,
+    px, relative,
 };
 
 use crate::{
@@ -38,6 +36,10 @@ use crate::{
 
 actions!(workspace, [ClearSelection, FocusSearch]);
 
+const SECONDS_PER_MINUTE: u64 = 60;
+const SECONDS_PER_HOUR: u64 = 3600;
+const SECONDS_PER_DAY: u64 = 86_400;
+
 pub struct Workspace {
     focus_handle: FocusHandle,
     snapshot: Option<Arc<Snapshot>>,
@@ -45,11 +47,8 @@ pub struct Workspace {
     scene: Option<Scene>,
     grouping: Grouping,
     selected: Option<usize>,
-    /// Search matches; `None` when the search box is empty.
     matches: Option<Rc<HashSet<usize>>>,
-    /// The same matches in name order, for stepping through with Enter.
-    match_order: Vec<usize>,
-    /// Position in `match_order` of the match shown last.
+    matches_by_name: Vec<usize>,
     match_cursor: Option<usize>,
     hidden: Rc<HashSet<Option<usize>>>,
     dark: Option<bool>,
@@ -59,7 +58,7 @@ pub struct Workspace {
     collect_view: Entity<CollectView>,
     _subscriptions: Vec<Subscription>,
     _ingest: Task<()>,
-    _save: Option<Task<()>>,
+    pending_save: Option<Task<()>>,
 }
 
 impl Workspace {
@@ -89,7 +88,7 @@ impl Workspace {
             }),
         ];
 
-        let ingest = cx.spawn(async move |this, cx| {
+        let ingest_task = cx.spawn(async move |this, cx| {
             while let Ok(snapshot) = snapshots.recv().await {
                 if this
                     .update(cx, |this, cx| this.receive(snapshot, cx))
@@ -111,7 +110,7 @@ impl Workspace {
             grouping: saved.grouping,
             selected: None,
             matches: None,
-            match_order: Vec::new(),
+            matches_by_name: Vec::new(),
             match_cursor: None,
             hidden: Rc::default(),
             dark: saved.dark,
@@ -120,8 +119,8 @@ impl Workspace {
             graph_view,
             collect_view,
             _subscriptions: subscriptions,
-            _ingest: ingest,
-            _save: None,
+            _ingest: ingest_task,
+            pending_save: None,
         };
         if let Some(snapshot) = saved.snapshot {
             this.show_snapshot(Arc::new(snapshot), cx);
@@ -133,13 +132,12 @@ impl Workspace {
         self.status.progress = snapshot.progress;
         self.collect_view
             .update(cx, |view, cx| view.set_status(self.status.clone(), cx));
-        // A new collection announces itself with no friends yet; keep showing
-        // the previous graph until real data arrives.
-        if !snapshot.nodes.is_empty() {
+        let has_friends = !snapshot.nodes.is_empty();
+        if has_friends {
             self.collected_at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
-                .map(|d| d.as_secs());
+                .map(|elapsed| elapsed.as_secs());
             self.show_snapshot(Arc::new(snapshot), cx);
             self.save(cx);
         }
@@ -159,8 +157,6 @@ impl Workspace {
         Some(scene.graph.people[self.selected?].id.clone())
     }
 
-    /// Shows `scene`, keeping the selection when that person is still there.
-    /// Group numbers can change with new data, so hidden groups reset.
     fn set_scene(
         &mut self,
         scene: Scene,
@@ -194,7 +190,6 @@ impl Workspace {
         self.push_highlight(cx);
     }
 
-    /// Selects a person and brings them into view.
     fn reveal(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.select(Some(ix), cx);
         self.graph_view.update(cx, |view, cx| view.focus(ix, cx));
@@ -215,7 +210,7 @@ impl Workspace {
             .scene
             .as_ref()
             .and_then(|scene| scene.graph.search(&query));
-        self.match_order = match (&matches, &self.scene) {
+        self.matches_by_name = match (&matches, &self.scene) {
             (Some(matches), Some(scene)) => {
                 let mut order: Vec<usize> = matches.iter().copied().collect();
                 order.sort_by_cached_key(|&ix| scene.graph.people[ix].display_name.to_lowercase());
@@ -228,20 +223,19 @@ impl Workspace {
         self.push_highlight(cx);
     }
 
-    /// Selects the next (or previous) search match and centers on it.
     fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let len = self.match_order.len();
+        let len = self.matches_by_name.len();
         if len == 0 {
             return;
         }
         let cursor = match (self.match_cursor, forward) {
             (None, true) => 0,
             (None, false) => len - 1,
-            (Some(c), true) => (c + 1) % len,
-            (Some(c), false) => (c + len - 1) % len,
+            (Some(cursor), true) => (cursor + 1) % len,
+            (Some(cursor), false) => (cursor + len - 1) % len,
         };
         self.match_cursor = Some(cursor);
-        self.reveal(self.match_order[cursor], cx);
+        self.reveal(self.matches_by_name[cursor], cx);
     }
 
     fn push_highlight(&mut self, cx: &mut Context<Self>) {
@@ -270,10 +264,14 @@ impl Workspace {
     fn save(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.snapshot.clone();
         let (collected_at, grouping, dark) = (self.collected_at, self.grouping, self.dark);
-        self._save = Some(cx.background_spawn(async move {
+        let previous = self.pending_save.take();
+        self.pending_save = Some(cx.background_spawn(async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
             let saved = SavedRef::new(snapshot.as_deref(), collected_at, grouping, dark);
-            if let Err(err) = saved.store() {
-                eprintln!("couldn't save state: {err:#}");
+            if let Err(error) = saved.store() {
+                eprintln!("dischound: could not save state: {error:#}");
             }
         }));
     }
@@ -320,7 +318,7 @@ impl Render for Workspace {
                         .child(self.render_legend(scene, cx)),
                 )
                 .when_some(self.selected, |this, ix| {
-                    this.child(self.render_inspector(scene, ix, cx))
+                    this.child(Self::render_inspector(scene, ix, cx))
                 })
                 .into_any_element(),
             None => self.render_empty_state(cx).into_any_element(),
@@ -362,8 +360,6 @@ impl Workspace {
                 h_flex()
                     .gap_1()
                     .pr_2()
-                    // Controls must not be part of the window's drag area,
-                    // or Windows treats their clicks as caption clicks.
                     .occlude()
                     .when(has_data, |this| {
                         this.child(
@@ -373,7 +369,7 @@ impl Workspace {
                                 .icon(IconName::RefreshCw)
                                 .label("Collect…")
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_collect_dialog(window, cx)
+                                    this.open_collect_dialog(window, cx);
                                 })),
                         )
                     })
@@ -409,7 +405,7 @@ impl Workspace {
                 .small()
                 .cleanable(true)
                 .prefix(Icon::new(IconName::Search).small().text_color(muted))
-                .when_some(counter, |this, counter| this.suffix(counter)),
+                .when_some(counter, Input::suffix),
         )
     }
 
@@ -438,18 +434,16 @@ impl Workspace {
             )
     }
 
-    /// The grouping switch and its color key, floating over the graph.
     fn render_legend(&self, scene: &Scene, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let groups = &scene.groups;
-        let entries: Vec<(Option<usize>, usize)> = (0..groups.groups.len())
-            .map(|g| (Some(g), groups.groups[g].members.len()))
+        let entries: Vec<(Option<usize>, usize)> = groups
+            .all
+            .iter()
+            .enumerate()
+            .map(|(ix, group)| (Some(ix), group.members.len()))
             .chain((!groups.ungrouped.is_empty()).then_some((None, groups.ungrouped.len())))
             .collect();
-        let grouping_ix = match scene.grouping() {
-            Grouping::MutualFriends => 0,
-            Grouping::Servers => 1,
-        };
 
         v_flex()
             .absolute()
@@ -466,22 +460,7 @@ impl Workspace {
             .rounded(theme.radius_lg)
             .shadow_sm()
             .occlude()
-            .child(
-                TabBar::new("grouping")
-                    .segmented()
-                    .xsmall()
-                    .selected_index(grouping_ix)
-                    .child(Tab::new().label("Clusters").flex_1())
-                    .child(Tab::new().label("Servers").flex_1())
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        let grouping = if *ix == 0 {
-                            Grouping::MutualFriends
-                        } else {
-                            Grouping::Servers
-                        };
-                        this.set_grouping(grouping, cx);
-                    })),
-            )
+            .child(Self::render_grouping_tabs(scene, cx))
             .child(
                 div().flex_1().min_h_0().child(
                     v_flex()
@@ -489,56 +468,7 @@ impl Workspace {
                         .size_full()
                         .overflow_y_scrollbar()
                         .children(entries.into_iter().map(|(group, count)| {
-                            let hidden = self.hidden.contains(&group);
-                            let id = match group {
-                                Some(g) => SharedString::from(format!("legend-{g}")),
-                                None => "legend-none".into(),
-                            };
-                            ListItem::new(id)
-                                .py_1()
-                                .px_2()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_group(group, cx)
-                                }))
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .text_sm()
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size_2p5()
-                                                .rounded_full()
-                                                .map(|this| {
-                                                    let color = scene.group_color(group, cx);
-                                                    if hidden {
-                                                        this.border_1().border_color(color)
-                                                    } else {
-                                                        this.bg(color)
-                                                    }
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .when(hidden, |this| {
-                                                    this.text_color(cx.theme().muted_foreground)
-                                                        .line_through()
-                                                })
-                                                .child(scene.group_label(group)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(count.to_string()),
-                                        ),
-                                )
+                            self.render_legend_entry(scene, group, count, cx)
                         })),
                 ),
             )
@@ -559,39 +489,91 @@ impl Workspace {
             )
     }
 
-    fn render_inspector(
+    fn render_grouping_tabs(scene: &Scene, cx: &Context<Self>) -> impl IntoElement {
+        let grouping_ix = match scene.grouping() {
+            Grouping::MutualFriends => 0,
+            Grouping::Servers => 1,
+        };
+        TabBar::new("grouping")
+            .segmented()
+            .xsmall()
+            .selected_index(grouping_ix)
+            .child(Tab::new().label("Clusters").flex_1())
+            .child(Tab::new().label("Servers").flex_1())
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                let grouping = if *ix == 0 {
+                    Grouping::MutualFriends
+                } else {
+                    Grouping::Servers
+                };
+                this.set_grouping(grouping, cx);
+            }))
+    }
+
+    fn render_legend_entry(
         &self,
         scene: &Scene,
-        ix: usize,
-        cx: &mut Context<Self>,
+        group: Option<usize>,
+        count: usize,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
+        let hidden = self.hidden.contains(&group);
+        let muted = cx.theme().muted_foreground;
+        let color = scene.group_color(group, cx);
+        let id = match group {
+            Some(group) => SharedString::from(format!("legend-{group}")),
+            None => "legend-none".into(),
+        };
+        ListItem::new(id)
+            .py_1()
+            .px_2()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_group(group, cx);
+            }))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .text_sm()
+                    .child(div().flex_none().size_2p5().rounded_full().map(|this| {
+                        if hidden {
+                            this.border_1().border_color(color)
+                        } else {
+                            this.bg(color)
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .when(hidden, |this| this.text_color(muted).line_through())
+                            .child(scene.group_label(group)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(count.to_string()),
+                    ),
+            )
+    }
+
+    fn render_inspector(scene: &Scene, ix: usize, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let graph = &scene.graph;
         let person = &graph.people[ix];
-        let group = scene.groups.of_person[ix];
-        let linked = scene.clusters_linked(ix);
 
         let mut mutuals = person.mutuals.clone();
-        mutuals.sort_by_cached_key(|&m| {
+        mutuals.sort_by_cached_key(|&mutual| {
             (
-                scene.groups.of_person[m].is_none(),
-                scene.groups.of_person[m],
-                graph.people[m].display_name.to_lowercase(),
+                scene.groups.of_person[mutual].is_none(),
+                scene.groups.of_person[mutual],
+                graph.people[mutual].display_name.to_lowercase(),
             )
         });
-
-        let section_title = |title: &'static str, count: usize| {
-            h_flex()
-                .px_4()
-                .pt_4()
-                .pb_1()
-                .gap_2()
-                .text_xs()
-                .font_medium()
-                .text_color(theme.muted_foreground)
-                .child(title)
-                .child(count.to_string())
-        };
 
         v_flex()
             .w_80()
@@ -601,82 +583,7 @@ impl Workspace {
             .text_color(theme.sidebar_foreground)
             .border_l_1()
             .border_color(theme.sidebar_border)
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(theme.sidebar_border)
-                    .child(
-                        h_flex()
-                            .items_start()
-                            .gap_3()
-                            .child(
-                                avatar(&person.display_name, person.avatar.as_ref())
-                                    .with_size(Size::Medium),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .pt_1()
-                                    .child(
-                                        div()
-                                            .text_lg()
-                                            .font_semibold()
-                                            .truncate()
-                                            .child(person.display_name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .truncate()
-                                            .child(format!("@{}", person.username)),
-                                    ),
-                            )
-                            .child(
-                                Button::new("clear-selection")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .tooltip_with_action(
-                                        "Close",
-                                        &ClearSelection,
-                                        Some("Workspace"),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| this.select(None, cx))),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .text_sm()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .size_2p5()
-                                            .rounded_full()
-                                            .bg(scene.group_color(group, cx)),
-                                    )
-                                    .child(div().truncate().child(scene.group_label(group))),
-                            )
-                            .when(
-                                scene.grouping() == Grouping::MutualFriends && linked > 0,
-                                |this| {
-                                    this.child(div().text_color(theme.muted_foreground).child(
-                                        format!(
-                                            "Knows people in {}",
-                                            count_label(linked, "other cluster")
-                                        ),
-                                    ))
-                                },
-                            ),
-                    ),
-            )
+            .child(Self::render_inspector_header(scene, ix, cx))
             .child(
                 div().flex_1().min_h_0().child(
                     v_flex()
@@ -684,7 +591,11 @@ impl Workspace {
                         .size_full()
                         .overflow_y_scrollbar()
                         .pb_4()
-                        .child(section_title("Mutual friends", mutuals.len()))
+                        .child(section_title(
+                            "Mutual friends",
+                            mutuals.len(),
+                            theme.muted_foreground,
+                        ))
                         .when(mutuals.is_empty(), |this| {
                             this.child(
                                 div()
@@ -694,69 +605,133 @@ impl Workspace {
                                     .child("None of your other friends."),
                             )
                         })
-                        .child(v_flex().px_2().children(mutuals.into_iter().map(|m| {
-                            let friend = &graph.people[m];
-                            ListItem::new(SharedString::from(format!("mutual-{}", friend.id)))
-                                .on_click(cx.listener(move |this, _, _, cx| this.reveal(m, cx)))
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .text_sm()
-                                        .child(
-                                            avatar(&friend.display_name, friend.avatar.as_ref())
-                                                .small(),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .child(friend.display_name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .size_2()
-                                                .rounded_full()
-                                                .bg(scene
-                                                    .group_color(scene.groups.of_person[m], cx)),
-                                        ),
-                                )
-                        })))
+                        .child(
+                            v_flex().px_2().children(
+                                mutuals
+                                    .into_iter()
+                                    .map(|mutual| Self::render_mutual(scene, mutual, cx)),
+                            ),
+                        )
                         .when(!person.servers.is_empty(), |this| {
-                            this.child(section_title("Shared servers", person.servers.len()))
-                                .child(v_flex().px_4().gap_2().children(person.servers.iter().map(
-                                    |&s| {
-                                        let server = &graph.servers[s];
-                                        h_flex()
-                                            .gap_2()
-                                            .text_sm()
-                                            .child(
-                                                avatar(&server.name, server.icon.as_ref()).small(),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .child(server.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(count_label(
-                                                        server.members.len(),
-                                                        "friend",
-                                                    )),
-                                            )
-                                    },
-                                )))
+                            this.child(section_title(
+                                "Shared servers",
+                                person.servers.len(),
+                                theme.muted_foreground,
+                            ))
+                            .child(
+                                v_flex().px_4().gap_2().children(
+                                    person
+                                        .servers
+                                        .iter()
+                                        .map(|&server| render_shared_server(graph, server, cx)),
+                                ),
+                            )
                         }),
                 ),
+            )
+    }
+
+    fn render_inspector_header(scene: &Scene, ix: usize, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let person = &scene.graph.people[ix];
+        let group = scene.groups.of_person[ix];
+        let linked = scene.clusters_linked(ix);
+
+        v_flex()
+            .p_4()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap_3()
+                    .child(
+                        avatar(&person.display_name, person.avatar.as_ref())
+                            .with_size(Size::Medium),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_semibold()
+                                    .truncate()
+                                    .child(person.display_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(format!("@{}", person.username)),
+                            ),
+                    )
+                    .child(
+                        Button::new("clear-selection")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip_with_action("Close", &ClearSelection, Some("Workspace"))
+                            .on_click(cx.listener(|this, _, _, cx| this.select(None, cx))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .text_sm()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size_2p5()
+                                    .rounded_full()
+                                    .bg(scene.group_color(group, cx)),
+                            )
+                            .child(div().truncate().child(scene.group_label(group))),
+                    )
+                    .when(
+                        scene.grouping() == Grouping::MutualFriends && linked > 0,
+                        |this| {
+                            this.child(div().text_color(theme.muted_foreground).child(format!(
+                                "Knows people in {}",
+                                count_label(linked, "other cluster")
+                            )))
+                        },
+                    ),
+            )
+    }
+
+    fn render_mutual(scene: &Scene, mutual: usize, cx: &Context<Self>) -> impl IntoElement {
+        let friend = &scene.graph.people[mutual];
+        ListItem::new(SharedString::from(format!("mutual-{}", friend.id)))
+            .on_click(cx.listener(move |this, _, _, cx| this.reveal(mutual, cx)))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .text_sm()
+                    .child(avatar(&friend.display_name, friend.avatar.as_ref()).small())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(friend.display_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .size_2()
+                            .rounded_full()
+                            .bg(scene.group_color(scene.groups.of_person[mutual], cx)),
+                    ),
             )
     }
 
@@ -767,7 +742,7 @@ impl Workspace {
             count_label(graph.links.len(), "connection"),
         ];
         if scene.grouping() == Grouping::MutualFriends {
-            summary.push(count_label(scene.groups.groups.len(), "cluster"));
+            summary.push(count_label(scene.groups.all.len(), "cluster"));
         } else {
             summary.push(count_label(graph.servers.len(), "shared server"));
         }
@@ -783,20 +758,54 @@ impl Workspace {
     }
 }
 
+fn section_title(title: &'static str, count: usize, color: Hsla) -> impl IntoElement {
+    h_flex()
+        .px_4()
+        .pt_4()
+        .pb_1()
+        .gap_2()
+        .text_xs()
+        .font_medium()
+        .text_color(color)
+        .child(title)
+        .child(count.to_string())
+}
+
+fn render_shared_server(graph: &FriendGraph, server: usize, cx: &App) -> impl IntoElement {
+    let server = &graph.servers[server];
+    h_flex()
+        .gap_2()
+        .text_sm()
+        .child(avatar(&server.name, server.icon.as_ref()).small())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(server.name.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(count_label(server.members.len(), "friend")),
+        )
+}
+
 fn collected_label(collected_at: Option<u64>) -> String {
-    let Some(at) = collected_at else {
+    let Some(collected_at) = collected_at else {
         return "Collected earlier".into();
     };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(at);
-    let ago = now.saturating_sub(at);
-    let (n, unit) = match ago {
-        0..60 => return "Collected just now".into(),
-        60..3600 => (ago / 60, "minute"),
-        3600..86_400 => (ago / 3600, "hour"),
-        _ => (ago / 86_400, "day"),
+        .map_or(collected_at, |elapsed| elapsed.as_secs());
+    let age = now.saturating_sub(collected_at);
+    let (n, unit) = match age {
+        0..SECONDS_PER_MINUTE => return "Collected just now".into(),
+        SECONDS_PER_MINUTE..SECONDS_PER_HOUR => (age / SECONDS_PER_MINUTE, "minute"),
+        SECONDS_PER_HOUR..SECONDS_PER_DAY => (age / SECONDS_PER_HOUR, "hour"),
+        _ => (age / SECONDS_PER_DAY, "day"),
     };
     format!("Collected {} ago", count_label(n as usize, unit))
 }

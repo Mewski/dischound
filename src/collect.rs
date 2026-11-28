@@ -1,33 +1,31 @@
-//! How to collect a friend graph, and where collection stands.
-
 use std::net::SocketAddr;
 
 use gpui_kit::{
+    AnyElement, App, Context, IntoElement, ParentElement as _, Render, RenderOnce, SharedString,
+    Styled as _, Window,
     component::{ActiveTheme as _, StyledExt as _, h_flex, link::Link, progress::Progress, v_flex},
-    *,
+    div,
 };
 
 use crate::graph;
 
 const PLUGIN_URL: &str = "https://github.com/Mewski/dischound/tree/main/plugin";
 
-/// Whether the app can receive data, and how far a collection has got.
 #[derive(Clone)]
 pub struct CollectStatus {
-    /// Where the app listens, or why it could not start listening.
     pub listener: Result<SocketAddr, SharedString>,
     pub progress: Option<graph::Progress>,
 }
 
 impl CollectStatus {
-    /// Whether the status needs attention over the usual "collected" note.
     pub fn is_notable(&self) -> bool {
-        self.listener.is_err() || self.progress.is_some_and(|p| p.stopped || !p.is_finished())
+        self.listener.is_err()
+            || self
+                .progress
+                .is_some_and(|progress| progress.stopped || !progress.is_finished())
     }
 }
 
-/// Setup steps followed by the live status. Retained so an open dialog
-/// follows progress as snapshots arrive.
 pub struct CollectView {
     status: CollectStatus,
 }
@@ -46,7 +44,7 @@ impl CollectView {
 impl Render for CollectView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let step = |n: usize, body: AnyElement| {
+        let step = |number: usize, body: AnyElement| {
             h_flex()
                 .items_start()
                 .gap_3()
@@ -61,7 +59,7 @@ impl Render for CollectView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(n.to_string()),
+                        .child(number.to_string()),
                 )
                 .child(div().flex_1().min_w_0().child(body))
         };
@@ -103,7 +101,6 @@ impl Render for CollectView {
     }
 }
 
-/// One line: listener error, progress, a stopped run, or readiness.
 #[derive(IntoElement)]
 pub struct CollectStatusLine {
     status: CollectStatus,

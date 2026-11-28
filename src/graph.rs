@@ -1,14 +1,9 @@
-//! The friend graph: what the Vesktop plugin sends, and the groupings and
-//! scores derived from it. Pure data; nothing here touches the UI.
-
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::SharedString;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization as _;
 
-/// One payload from the plugin. The plugin resends the whole accumulated
-/// snapshot as it goes, so the latest one always replaces the previous.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Snapshot {
     pub nodes: Vec<SnapshotFriend>,
@@ -50,7 +45,6 @@ pub struct SnapshotServer {
 pub struct Progress {
     pub done: u32,
     pub total: u32,
-    /// The run ended before every friend was collected.
     #[serde(default)]
     pub stopped: bool,
 }
@@ -66,27 +60,20 @@ pub struct Person {
     pub username: SharedString,
     pub display_name: SharedString,
     pub avatar: Option<SharedString>,
-    /// Indices of friends this person is also friends with.
     pub mutuals: Vec<usize>,
-    /// Indices into [`FriendGraph::servers`] of servers shared with you.
     pub servers: Vec<usize>,
-    /// Username and display name folded for search.
     search_key: String,
 }
 
 pub struct Server {
     pub name: SharedString,
     pub icon: Option<SharedString>,
-    /// Friends who are in this server, in friend order.
     pub members: Vec<usize>,
 }
 
-/// Your friends, the friendships between them, and the servers you share.
 pub struct FriendGraph {
     pub people: Vec<Person>,
-    /// Shared servers, most members first.
     pub servers: Vec<Server>,
-    /// Each friendship between two of your friends, once.
     pub links: Vec<(usize, usize)>,
 }
 
@@ -99,8 +86,6 @@ impl FriendGraph {
             .map(|(ix, friend)| (friend.id.as_str(), ix))
             .collect();
 
-        // Servers in order of first appearance, then stably by member count, so
-        // ties keep a deterministic order.
         let mut server_ix: HashMap<&str, usize> = HashMap::new();
         let mut server_ids: Vec<&str> = Vec::new();
         let mut members: Vec<Vec<usize>> = Vec::new();
@@ -127,9 +112,10 @@ impl FriendGraph {
             .map(|&ix| {
                 let info = snapshot.servers.get(server_ids[ix]);
                 Server {
-                    name: info
-                        .map(|server| SharedString::from(server.name.clone()))
-                        .unwrap_or_else(|| "Unknown server".into()),
+                    name: info.map_or_else(
+                        || "Unknown server".into(),
+                        |server| SharedString::from(server.name.clone()),
+                    ),
                     icon: info.and_then(|server| server.icon.clone().map(Into::into)),
                     members: std::mem::take(&mut members[ix]),
                 }
@@ -172,22 +158,22 @@ impl FriendGraph {
             })
             .collect::<Vec<_>>();
 
-        // Friendship is mutual: if either side lists the other, both count it.
         let mut seen = HashSet::new();
         let mut links = Vec::new();
-        for (a, person) in people.iter().enumerate() {
-            for &b in &person.mutuals {
-                if a != b && seen.insert((a.min(b), a.max(b))) {
-                    links.push((a, b));
+        for (person_ix, person) in people.iter().enumerate() {
+            for &friend_ix in &person.mutuals {
+                let pair = (person_ix.min(friend_ix), person_ix.max(friend_ix));
+                if person_ix != friend_ix && seen.insert(pair) {
+                    links.push((person_ix, friend_ix));
                 }
             }
         }
         for person in &mut people {
             person.mutuals.clear();
         }
-        for &(a, b) in &links {
-            people[a].mutuals.push(b);
-            people[b].mutuals.push(a);
+        for &(source, target) in &links {
+            people[source].mutuals.push(target);
+            people[target].mutuals.push(source);
         }
 
         Self {
@@ -197,8 +183,6 @@ impl FriendGraph {
         }
     }
 
-    /// People whose username or display name contains `query`, ignoring case
-    /// and accents. `None` when the query is blank.
     pub fn search(&self, query: &str) -> Option<HashSet<usize>> {
         let query = fold_for_search(query.trim());
         if query.is_empty() {
@@ -220,39 +204,32 @@ fn dedup_in_order(values: &mut Vec<usize>) {
     values.retain(|value| seen.insert(*value));
 }
 
+const COMBINING_DIACRITICS: std::ops::RangeInclusive<char> = '\u{0300}'..='\u{036f}';
+
 fn fold_for_search(text: &str) -> String {
     text.nfd()
-        .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
+        .filter(|character| !COMBINING_DIACRITICS.contains(character))
         .flat_map(char::to_lowercase)
         .collect()
 }
 
-/// How people are grouped into colored clusters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Grouping {
-    /// Communities found from who is friends with whom.
     #[default]
     MutualFriends,
-    /// Each person goes with the most popular server they share with you.
     Servers,
 }
 
 pub struct Group {
     pub members: Vec<usize>,
-    /// The server that defines this group, for [`Grouping::Servers`].
     pub server: Option<usize>,
 }
 
-/// A grouping applied to a [`FriendGraph`]. Group indices are ordered by size,
-/// largest first.
 pub struct Groups {
     pub grouping: Grouping,
-    pub groups: Vec<Group>,
-    /// The group of each person; `None` when nothing places them in one.
+    pub all: Vec<Group>,
     pub of_person: Vec<Option<usize>>,
-    /// Bridge score of each person, from 0 to 1. See [`bridge_scores`].
     pub bridge: Vec<f32>,
-    /// People without a group.
     pub ungrouped: Vec<usize>,
 }
 
@@ -263,7 +240,12 @@ impl Groups {
             Grouping::Servers => cluster_by_servers(graph),
         };
 
-        let group_count = of_person.iter().flatten().map(|g| g + 1).max().unwrap_or(0);
+        let group_count = of_person
+            .iter()
+            .flatten()
+            .map(|group| group + 1)
+            .max()
+            .unwrap_or(0);
         let mut groups: Vec<Group> = (0..group_count)
             .map(|ix| Group {
                 members: Vec::new(),
@@ -278,8 +260,6 @@ impl Groups {
             }
         }
 
-        // Server groups keep the server's rank so the color and index follow
-        // the server; drop servers nobody picked as their main one.
         let mut remap = vec![None; groups.len()];
         let mut kept = Vec::new();
         for (old_ix, group) in groups.into_iter().enumerate() {
@@ -290,13 +270,13 @@ impl Groups {
         }
         let of_person: Vec<Option<usize>> = of_person
             .into_iter()
-            .map(|group| group.and_then(|g| remap[g]))
+            .map(|group| group.and_then(|old_ix| remap[old_ix]))
             .collect();
 
         let bridge = bridge_scores(graph, &of_person);
         Self {
             grouping,
-            groups: kept,
+            all: kept,
             of_person,
             bridge,
             ungrouped,
@@ -304,44 +284,37 @@ impl Groups {
     }
 }
 
-/// Communities found by the Louvain method: people are moved between
-/// clusters while that raises modularity (more links inside clusters than
-/// chance would give), then clusters are merged into single nodes and the
-/// process repeats until nothing improves. Friends are visited in order, so
-/// the result is deterministic. People without mutual friends get no cluster.
 fn cluster_by_mutual_friends(graph: &FriendGraph) -> Vec<Option<usize>> {
     let n = graph.people.len();
-    // Each level is a weighted graph; level 0 is the friend graph itself.
     let mut adjacency: Vec<Vec<(usize, f64)>> = graph
         .people
         .iter()
-        .map(|person| person.mutuals.iter().map(|&m| (m, 1.)).collect())
+        .map(|person| person.mutuals.iter().map(|&mutual| (mutual, 1.)).collect())
         .collect();
     let mut self_loops = vec![0.; n];
-    // Community of each original person.
     let mut membership: Vec<usize> = (0..n).collect();
 
     loop {
         let community = louvain_pass(&adjacency, &self_loops);
-        let count = community.iter().max().map_or(0, |c| c + 1);
+        let count = community.iter().max().map_or(0, |last| last + 1);
         if count == adjacency.len() {
             break;
         }
-        for c in &mut membership {
-            *c = community[*c];
+        for member_community in &mut membership {
+            *member_community = community[*member_community];
         }
         let mut next_adjacency: Vec<HashMap<usize, f64>> = vec![HashMap::new(); count];
         let mut next_loops = vec![0.; count];
         for (node, edges) in adjacency.iter().enumerate() {
-            let c = community[node];
-            next_loops[c] += self_loops[node];
+            let own = community[node];
+            next_loops[own] += self_loops[node];
             for &(other, weight) in edges {
-                let d = community[other];
-                if c == d {
-                    // Seen from both ends.
-                    next_loops[c] += weight / 2.;
+                let neighbor = community[other];
+                if own == neighbor {
+                    let counted_from_both_ends = weight / 2.;
+                    next_loops[own] += counted_from_both_ends;
                 } else {
-                    *next_adjacency[c].entry(d).or_default() += weight;
+                    *next_adjacency[own].entry(neighbor).or_default() += weight;
                 }
             }
         }
@@ -356,40 +329,42 @@ fn cluster_by_mutual_friends(graph: &FriendGraph) -> Vec<Option<usize>> {
         self_loops = next_loops;
     }
 
-    // Number clusters by size, largest first, among people with mutuals.
     let mut sizes: Vec<(usize, usize)> = Vec::new();
-    for (ix, &c) in membership.iter().enumerate() {
+    for (ix, &member_community) in membership.iter().enumerate() {
         if graph.people[ix].mutuals.is_empty() {
             continue;
         }
-        match sizes.iter_mut().find(|(community, _)| *community == c) {
+        match sizes
+            .iter_mut()
+            .find(|(community, _)| *community == member_community)
+        {
             Some((_, size)) => *size += 1,
-            None => sizes.push((c, 1)),
+            None => sizes.push((member_community, 1)),
         }
     }
     sizes.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
     let cluster_of: HashMap<usize, usize> = sizes
         .iter()
         .enumerate()
-        .map(|(cluster, &(c, _))| (c, cluster))
+        .map(|(cluster, &(community, _))| (community, cluster))
         .collect();
 
     membership
         .iter()
         .enumerate()
-        .map(|(ix, c)| {
+        .map(|(ix, community)| {
             if graph.people[ix].mutuals.is_empty() {
                 None
             } else {
-                cluster_of.get(c).copied()
+                cluster_of.get(community).copied()
             }
         })
         .collect()
 }
 
-/// One Louvain level: greedily moves each node to the neighboring community
-/// with the best modularity gain until no move helps. Returns compact
-/// community indices in order of first appearance.
+const MIN_MODULARITY_GAIN: f64 = 1e-12;
+const MAX_LOUVAIN_SWEEPS: usize = 100;
+
 fn louvain_pass(adjacency: &[Vec<(usize, f64)>], self_loops: &[f64]) -> Vec<usize> {
     let n = adjacency.len();
     let degree: Vec<f64> = (0..n)
@@ -404,9 +379,7 @@ fn louvain_pass(adjacency: &[Vec<(usize, f64)>], self_loops: &[f64]) -> Vec<usiz
     let mut links_to: HashMap<usize, f64> = HashMap::new();
     let mut order: Vec<usize> = Vec::new();
 
-    // Each sweep strictly raises modularity, so this terminates; the cap
-    // only bounds pathological floating-point cycles.
-    for _ in 0..100 {
+    for _ in 0..MAX_LOUVAIN_SWEEPS {
         let mut moved = false;
         for node in 0..n {
             let own = community[node];
@@ -415,20 +388,20 @@ fn louvain_pass(adjacency: &[Vec<(usize, f64)>], self_loops: &[f64]) -> Vec<usiz
             links_to.clear();
             order.clear();
             for &(other, weight) in &adjacency[node] {
-                let c = community[other];
-                let entry = links_to.entry(c).or_insert_with(|| {
-                    order.push(c);
+                let neighbor = community[other];
+                let entry = links_to.entry(neighbor).or_insert_with(|| {
+                    order.push(neighbor);
                     0.
                 });
                 *entry += weight;
             }
-            let gain = |c: usize, links: f64| links - total[c] * degree[node] / two_m;
+            let gain = |target: usize, links: f64| links - total[target] * degree[node] / two_m;
 
             let mut best = (own, gain(own, links_to.get(&own).copied().unwrap_or(0.)));
-            for &c in &order {
-                let g = gain(c, links_to[&c]);
-                if g > best.1 + 1e-12 {
-                    best = (c, g);
+            for &candidate in &order {
+                let candidate_gain = gain(candidate, links_to[&candidate]);
+                if candidate_gain > best.1 + MIN_MODULARITY_GAIN {
+                    best = (candidate, candidate_gain);
                 }
             }
             total[best.0] += degree[node];
@@ -445,15 +418,13 @@ fn louvain_pass(adjacency: &[Vec<(usize, f64)>], self_loops: &[f64]) -> Vec<usiz
     let mut renumber: HashMap<usize, usize> = HashMap::new();
     community
         .iter()
-        .map(|c| {
+        .map(|own| {
             let next = renumber.len();
-            *renumber.entry(*c).or_insert(next)
+            *renumber.entry(*own).or_insert(next)
         })
         .collect()
 }
 
-/// Each person joins the group of their most popular shared server (the
-/// first listed wins ties). Servers are already ranked by popularity.
 fn cluster_by_servers(graph: &FriendGraph) -> Vec<Option<usize>> {
     graph
         .people
@@ -462,7 +433,7 @@ fn cluster_by_servers(graph: &FriendGraph) -> Vec<Option<usize>> {
             let mut best: Option<usize> = None;
             for &server in &person.servers {
                 let members = graph.servers[server].members.len();
-                if best.is_none_or(|b| members > graph.servers[b].members.len()) {
+                if best.is_none_or(|current| members > graph.servers[current].members.len()) {
                     best = Some(server);
                 }
             }
@@ -471,10 +442,6 @@ fn cluster_by_servers(graph: &FriendGraph) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// How much a person links separate groups: the share of their mutual friends
-/// who are in a different group, weighted by `log2(mutual friends + 1)` so
-/// well-connected people rank above someone with a single outside friend.
-/// Scaled so the highest score is 1.
 fn bridge_scores(graph: &FriendGraph, of_person: &[Option<usize>]) -> Vec<f32> {
     let mut scores: Vec<f32> = graph
         .people
@@ -512,11 +479,11 @@ mod tests {
             username: id.into(),
             display_name: None,
             avatar: None,
-            mutuals: mutuals.iter().map(|m| m.to_string()).collect(),
+            mutuals: mutuals.iter().map(ToString::to_string).collect(),
             guilds: guilds
                 .iter()
-                .map(|g| SnapshotGuild {
-                    id: g.to_string(),
+                .map(|guild| SnapshotGuild {
+                    id: (*guild).to_string(),
                     nick: None,
                 })
                 .collect(),
@@ -530,7 +497,6 @@ mod tests {
         })
     }
 
-    /// Two triangles joined by one link, plus a friend with no mutuals.
     fn two_triangles() -> FriendGraph {
         graph(vec![
             friend("a", &["b", "c"], &["s1"]),
@@ -557,14 +523,14 @@ mod tests {
     fn mutual_friend_clusters_split_the_triangles() {
         let graph = two_triangles();
         let groups = Groups::new(&graph, Grouping::MutualFriends);
-        let of = &groups.of_person;
-        assert_eq!(of[0], of[1]);
-        assert_eq!(of[1], of[2]);
-        assert_eq!(of[3], of[4]);
-        assert_eq!(of[4], of[5]);
-        assert_ne!(of[0], of[3]);
-        assert_eq!(of[6], None);
-        assert_eq!(groups.groups.len(), 2);
+        let of_person = &groups.of_person;
+        assert_eq!(of_person[0], of_person[1]);
+        assert_eq!(of_person[1], of_person[2]);
+        assert_eq!(of_person[3], of_person[4]);
+        assert_eq!(of_person[4], of_person[5]);
+        assert_ne!(of_person[0], of_person[3]);
+        assert_eq!(of_person[6], None);
+        assert_eq!(groups.all.len(), 2);
         assert_eq!(groups.ungrouped, vec![6]);
     }
 
@@ -573,7 +539,7 @@ mod tests {
         let graph = two_triangles();
         let groups = Groups::new(&graph, Grouping::MutualFriends);
         let top = (0..graph.people.len())
-            .max_by(|&a, &b| groups.bridge[a].total_cmp(&groups.bridge[b]))
+            .max_by(|&first, &second| groups.bridge[first].total_cmp(&groups.bridge[second]))
             .unwrap();
         assert!(top == 2 || top == 3);
         assert_eq!(groups.bridge[top], 1.);
@@ -585,13 +551,12 @@ mod tests {
     fn server_grouping_picks_the_most_shared_server() {
         let graph = two_triangles();
         let groups = Groups::new(&graph, Grouping::Servers);
-        // s1 and s2 each have three members; s1 appears first, so it ranks first.
         assert_eq!(graph.servers[0].members, vec![0, 1, 2]);
         assert_eq!(groups.of_person[2], Some(0));
         assert_eq!(groups.of_person[3], groups.of_person[4]);
         assert_eq!(groups.of_person[5], None);
         assert_eq!(groups.of_person[6], Some(2));
-        assert_eq!(groups.groups[0].members, vec![0, 1, 2]);
+        assert_eq!(groups.all[0].members, vec![0, 1, 2]);
     }
 
     #[test]

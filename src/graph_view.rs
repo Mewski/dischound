@@ -1,11 +1,3 @@
-//! The interactive graph: a pannable, zoomable canvas of people.
-//!
-//! Group outlines, links and node rims are painted on a canvas; people are
-//! elements on top so avatars load through the standard image pipeline and
-//! each person gets hover and drag handling. Everything here is world
-//! geometry scaled by the zoom level, which is why it works in raw pixels
-//! rather than the rem scale used by the rest of the interface.
-
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -14,13 +6,18 @@ use std::{
 };
 
 use gpui_kit::{
+    AnyElement, App, BorderStyle, Bounds, Context, DispatchPhase, EventEmitter, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Point, Render, ScrollEvent,
+    StatefulInteractiveElement as _, Styled, Task, Window, anchored, canvas,
     component::{
-        ActiveTheme as _, IconName, Sizable as _, Size, StyledExt as _,
+        ActiveTheme as _, IconName, Sizable as _, Size, StyledExt,
         button::{Button, ButtonVariants as _},
         h_flex, v_flex,
     },
+    deferred, div, point,
     prelude::FluentBuilder as _,
-    *,
+    px, quad, relative, size, transparent_black,
 };
 
 use crate::{
@@ -32,43 +29,34 @@ use crate::{
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 6.;
-/// Zoom used when centering on one person, unless already closer.
-const FOCUS_ZOOM: f32 = 1.2;
-/// Pointer travel, in pixels, that turns a press into a drag.
-const DRAG_THRESHOLD: f32 = 3.;
-/// Names smaller than this on screen are unreadable, so they are hidden.
-const MIN_LABEL_SIZE: f32 = 7.;
+const MAX_FIT_ZOOM: f32 = 1.5;
+const MIN_FOCUS_ZOOM: f32 = 1.2;
+const DRAG_THRESHOLD_PIXELS: f32 = 3.;
+const MIN_READABLE_LABEL_SIZE: f32 = 7.;
 const DIMMED_OPACITY: f32 = 0.22;
-/// Share of the remaining distance the camera covers each frame.
-const CAMERA_EASING: f32 = 0.16;
-/// Width of the workspace's floating legend, including its offset.
-const LEGEND_WIDTH_REMS: f32 = 17.;
+const CAMERA_EASING_PER_FRAME: f32 = 0.16;
+const LEGEND_WIDTH_WITH_OFFSET_REMS: f32 = 17.;
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const FIT_MARGIN: f32 = 56.;
+const LABEL_ALLOWANCE_BELOW_PERSON: f32 = 16.;
 
 pub enum GraphEvent {
-    /// A person was clicked (`Some`) or empty space was clicked (`None`).
     Select(Option<usize>),
 }
 
 impl EventEmitter<GraphEvent> for GraphView {}
 
-/// What the owner wants highlighted. The graph only reads it.
 #[derive(Clone, Default)]
 pub struct Highlight {
     pub selected: Option<usize>,
-    /// Search matches; `None` when not searching.
     pub matches: Option<Rc<HashSet<usize>>>,
-    /// Hidden groups; `None` stands for people without a group.
     pub hidden: Rc<HashSet<Option<usize>>>,
 }
 
-/// What the camera does on its own between user gestures.
 #[derive(Clone, Copy, PartialEq)]
 enum Camera {
-    /// Keep everyone in view as the graph grows and settles.
-    Follow,
-    /// Stay where the user put it.
+    FollowEveryone,
     Free,
-    /// Track one person.
     Focus { ix: usize, zoom: f32 },
 }
 
@@ -76,15 +64,11 @@ pub struct GraphView {
     scene: Option<Scene>,
     layout: Option<Layout>,
     highlight: Highlight,
-    /// Mutual friends of the selected person.
     selected_mutuals: HashSet<usize>,
-    /// World origin offset from the canvas center, in pixels.
-    pan: Point<Pixels>,
+    pan_from_center: Point<Pixels>,
     zoom: f32,
     camera: Camera,
-    /// Canvas bounds in window coordinates, from the last prepaint.
-    bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// The window's rem size from the last render, for rem-based insets.
+    window_bounds: Rc<Cell<Bounds<Pixels>>>,
     rem_size: Cell<Pixels>,
     hovered: Option<usize>,
     drag: Option<Drag>,
@@ -109,10 +93,8 @@ impl GraphView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let ticker = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                if this.update(cx, |this, cx| this.step(cx)).is_err() {
+                cx.background_executor().timer(FRAME_INTERVAL).await;
+                if this.update(cx, Self::step).is_err() {
                     break;
                 }
             }
@@ -122,10 +104,10 @@ impl GraphView {
             layout: None,
             highlight: Highlight::default(),
             selected_mutuals: HashSet::new(),
-            pan: Point::default(),
+            pan_from_center: Point::default(),
             zoom: 1.,
-            camera: Camera::Follow,
-            bounds: Rc::new(Cell::new(Bounds::default())),
+            camera: Camera::FollowEveryone,
+            window_bounds: Rc::new(Cell::new(Bounds::default())),
             rem_size: Cell::new(px(16.)),
             hovered: None,
             drag: None,
@@ -133,7 +115,6 @@ impl GraphView {
         }
     }
 
-    /// Shows `scene`, keeping everyone already on screen where they are.
     pub fn set_scene(&mut self, scene: Option<Scene>, cx: &mut Context<Self>) {
         let previous = match (&self.scene, &self.layout) {
             (Some(old), Some(layout)) => layout.positions_by_id(&old.graph),
@@ -145,8 +126,8 @@ impl GraphView {
         self.scene = scene;
         self.hovered = None;
         self.drag = None;
-        // Person indices are per scene.
-        if matches!(self.camera, Camera::Focus { .. }) {
+        let person_indices_changed = matches!(self.camera, Camera::Focus { .. });
+        if person_indices_changed {
             self.camera = Camera::Free;
         }
         self.update_selected_mutuals();
@@ -159,11 +140,10 @@ impl GraphView {
         cx.notify();
     }
 
-    /// Glides the camera to a person and keeps them centered.
     pub fn focus(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.camera = Camera::Focus {
             ix,
-            zoom: self.zoom.max(FOCUS_ZOOM),
+            zoom: self.zoom.max(MIN_FOCUS_ZOOM),
         };
         cx.notify();
     }
@@ -184,10 +164,11 @@ impl GraphView {
             changed = true;
         }
         if let Some((zoom, pan)) = self.camera_target() {
-            let (dz, dp) = (zoom - self.zoom, pan - self.pan);
-            if dz.abs() > 1e-3 || dp.x.abs() > px(0.5) || dp.y.abs() > px(0.5) {
-                self.zoom += dz * CAMERA_EASING;
-                self.pan += dp * CAMERA_EASING;
+            let (zoom_delta, pan_delta) = (zoom - self.zoom, pan - self.pan_from_center);
+            if zoom_delta.abs() > 1e-3 || pan_delta.x.abs() > px(0.5) || pan_delta.y.abs() > px(0.5)
+            {
+                self.zoom += zoom_delta * CAMERA_EASING_PER_FRAME;
+                self.pan_from_center += pan_delta * CAMERA_EASING_PER_FRAME;
                 changed = true;
             }
         }
@@ -199,47 +180,51 @@ impl GraphView {
     fn camera_target(&self) -> Option<(f32, Point<Pixels>)> {
         match self.camera {
             Camera::Free => None,
-            Camera::Follow => self.fit_target(),
+            Camera::FollowEveryone => self.fit_target(),
             Camera::Focus { ix, zoom } => {
-                let pos = self.layout.as_ref()?.bodies().get(ix)?.pos;
-                Some((zoom, point(px(-pos.x * zoom), px(-pos.y * zoom))))
+                let position = self.layout.as_ref()?.bodies().get(ix)?.pos;
+                Some((zoom, point(px(-position.x * zoom), px(-position.y * zoom))))
             }
         }
     }
 
-    /// Zoom and pan that center every visible person, names included.
     fn fit_target(&self) -> Option<(f32, Point<Pixels>)> {
         let (scene, layout) = (self.scene.as_ref()?, self.layout.as_ref()?);
-        let size = self.bounds.get().size;
-        if size.width <= px(0.) || size.height <= px(0.) {
+        let canvas_size = self.window_bounds.get().size;
+        if canvas_size.width <= px(0.) || canvas_size.height <= px(0.) {
             return None;
         }
         let mut min = Vec2::new(f32::MAX, f32::MAX);
         let mut max = Vec2::new(f32::MIN, f32::MIN);
         for (ix, body) in layout.bodies().iter().enumerate() {
             if self.is_visible(scene, ix) {
-                let r = body.radius;
-                min = Vec2::new(min.x.min(body.pos.x - r), min.y.min(body.pos.y - r));
-                max = Vec2::new(max.x.max(body.pos.x + r), max.y.max(body.pos.y + r + 16.));
+                let radius = body.radius;
+                min = Vec2::new(
+                    min.x.min(body.pos.x - radius),
+                    min.y.min(body.pos.y - radius),
+                );
+                max = Vec2::new(
+                    max.x.max(body.pos.x + radius),
+                    max.y
+                        .max(body.pos.y + radius + LABEL_ALLOWANCE_BELOW_PERSON),
+                );
             }
         }
         if min.x > max.x {
             return None;
         }
-        let margin = 56.;
-        // The legend floats over the leading edge; keep the fit clear of it
-        // when there is room.
-        let legend = LEGEND_WIDTH_REMS * self.rem_size.get().as_f32();
-        let inset = if size.width.as_f32() > legend * 3. {
-            legend
+        let legend_width = LEGEND_WIDTH_WITH_OFFSET_REMS * self.rem_size.get().as_f32();
+        let legend_inset = if canvas_size.width.as_f32() > legend_width * 3. {
+            legend_width
         } else {
             0.
         };
-        let zoom = ((size.width.as_f32() - inset - margin * 2.) / (max.x - min.x).max(1.))
-            .min((size.height.as_f32() - margin * 2.) / (max.y - min.y).max(1.))
-            .clamp(MIN_ZOOM, 1.5);
+        let zoom = ((canvas_size.width.as_f32() - legend_inset - FIT_MARGIN * 2.)
+            / (max.x - min.x).max(1.))
+        .min((canvas_size.height.as_f32() - FIT_MARGIN * 2.) / (max.y - min.y).max(1.))
+        .clamp(MIN_ZOOM, MAX_FIT_ZOOM);
         let pan = point(
-            px(-(min.x + max.x) / 2. * zoom + inset / 2.),
+            px(-(min.x + max.x) / 2. * zoom + legend_inset / 2.),
             px(-(min.y + max.y) / 2. * zoom),
         );
         Some((zoom, pan))
@@ -249,7 +234,6 @@ impl GraphView {
         !self.highlight.hidden.contains(&scene.groups.of_person[ix])
     }
 
-    /// Whether a person stands out given the current search or selection.
     fn is_emphasized(&self, ix: usize) -> bool {
         if let Some(matches) = &self.highlight.matches {
             return matches.contains(&ix);
@@ -266,22 +250,26 @@ impl GraphView {
                 .highlight
                 .matches
                 .as_ref()
-                .is_some_and(|m| m.contains(&ix))
+                .is_some_and(|matches| matches.contains(&ix))
     }
 
     fn to_world(&self, position: Point<Pixels>) -> Vec2 {
-        let center = self.bounds.get().center();
+        let center = self.window_bounds.get().center();
         Vec2::new(
-            (position.x - center.x - self.pan.x).as_f32() / self.zoom,
-            (position.y - center.y - self.pan.y).as_f32() / self.zoom,
+            (position.x - center.x - self.pan_from_center.x).as_f32() / self.zoom,
+            (position.y - center.y - self.pan_from_center.y).as_f32() / self.zoom,
         )
     }
 
-    /// Zooms by `factor`, keeping `anchor` (relative to the canvas center)
-    /// fixed on screen.
-    fn zoom_around(&mut self, factor: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+    fn zoom_around(
+        &mut self,
+        factor: f32,
+        anchor_from_center: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
         let zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        self.pan = anchor - (anchor - self.pan) * (zoom / self.zoom);
+        self.pan_from_center =
+            anchor_from_center - (anchor_from_center - self.pan_from_center) * (zoom / self.zoom);
         self.zoom = zoom;
         self.camera = Camera::Free;
         cx.notify();
@@ -289,7 +277,7 @@ impl GraphView {
 
     fn on_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(20.)).y.as_f32();
-        let anchor = event.position - self.bounds.get().center();
+        let anchor = event.position - self.window_bounds.get().center();
         self.zoom_around(2f32.powf(delta * 0.002), anchor, cx);
     }
 
@@ -319,14 +307,14 @@ impl GraphView {
     fn on_pointer_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(drag) = &mut self.drag else { return };
         let past_threshold = |start: Point<Pixels>| {
-            let d = position - start;
-            (d.x.as_f32().powi(2) + d.y.as_f32().powi(2)).sqrt() > DRAG_THRESHOLD
+            let offset = position - start;
+            (offset.x.as_f32().powi(2) + offset.y.as_f32().powi(2)).sqrt() > DRAG_THRESHOLD_PIXELS
         };
         match drag {
             Drag::Pan { start, last, moved } => {
                 *moved |= past_threshold(*start);
                 if *moved {
-                    self.pan += position - *last;
+                    self.pan_from_center += position - *last;
                     *last = position;
                     self.camera = Camera::Free;
                     cx.notify();
@@ -376,24 +364,45 @@ impl GraphView {
         cx.notify();
     }
 
-    /// Group outlines, links and node rims, in world coordinates.
     fn paint_data(&self, scene: &Scene, layout: &Layout, cx: &App) -> PaintData {
-        let graph = &scene.graph;
-        let groups = &scene.groups;
         let bodies = layout.bodies();
+        let discs = (0..bodies.len())
+            .filter(|&ix| self.is_visible(scene, ix))
+            .map(|ix| Disc {
+                center: bodies[ix].pos,
+                radius: bodies[ix].radius,
+                color: scene.group_color(scene.groups.of_person[ix], cx),
+                dimmed: !self.is_emphasized(ix),
+                ringed: self.is_ringed(ix),
+            })
+            .collect();
 
+        PaintData {
+            outlines: self.group_outlines(scene, layout, cx),
+            links: self.visible_links(scene, layout),
+            discs,
+            link_color: cx.theme().muted_foreground,
+            selected_link_color: cx.theme().foreground,
+            has_selection: self.highlight.selected.is_some(),
+            pan_from_center: self.pan_from_center,
+            zoom: self.zoom,
+        }
+    }
+
+    fn group_outlines(&self, scene: &Scene, layout: &Layout, cx: &App) -> Vec<Outline> {
+        let bodies = layout.bodies();
         let mut outlines = Vec::new();
         let mut points = Vec::new();
-        for group in 0..groups.groups.len() {
+        for (group, group_entry) in scene.groups.all.iter().enumerate() {
             if self.highlight.hidden.contains(&Some(group)) {
                 continue;
             }
             points.clear();
-            for &ix in &groups.groups[group].members {
+            for &ix in &group_entry.members {
                 hull::node_outline_points(
                     bodies[ix].pos,
                     bodies[ix].radius,
-                    graph.people[ix].display_name.chars().count(),
+                    scene.graph.people[ix].display_name.chars().count(),
                     &mut points,
                 );
             }
@@ -406,47 +415,30 @@ impl GraphView {
                 });
             }
         }
+        outlines
+    }
 
-        // Grouped by mutual friends, the links are the structure being shown.
-        // Grouped by servers they would bury it, so only the selected
-        // person's links appear.
-        let all_links = scene.grouping() == Grouping::MutualFriends;
+    fn visible_links(&self, scene: &Scene, layout: &Layout) -> Vec<Link> {
+        let bodies = layout.bodies();
+        let links_are_the_structure = scene.grouping() == Grouping::MutualFriends;
         let mut links = Vec::new();
-        for &(a, b) in &graph.links {
-            if !self.is_visible(scene, a) || !self.is_visible(scene, b) {
+        for &(source, target) in &scene.graph.links {
+            if !self.is_visible(scene, source) || !self.is_visible(scene, target) {
                 continue;
             }
             let touches_selected = self
                 .highlight
                 .selected
-                .is_some_and(|selected| a == selected || b == selected);
-            if all_links || touches_selected {
-                let strong = self.highlight.selected.is_none() || touches_selected;
-                links.push((bodies[a].pos, bodies[b].pos, strong));
+                .is_some_and(|selected| source == selected || target == selected);
+            if links_are_the_structure || touches_selected {
+                links.push(Link {
+                    from: bodies[source].pos,
+                    to: bodies[target].pos,
+                    emphasized: self.highlight.selected.is_none() || touches_selected,
+                });
             }
         }
-
-        let discs = (0..bodies.len())
-            .filter(|&ix| self.is_visible(scene, ix))
-            .map(|ix| Disc {
-                center: bodies[ix].pos,
-                radius: bodies[ix].radius,
-                color: scene.group_color(groups.of_person[ix], cx),
-                dimmed: !self.is_emphasized(ix),
-                ringed: self.is_ringed(ix),
-            })
-            .collect();
-
-        PaintData {
-            outlines,
-            links,
-            discs,
-            link_color: cx.theme().muted_foreground,
-            selected_link_color: cx.theme().foreground,
-            has_selection: self.highlight.selected.is_some(),
-            pan: self.pan,
-            zoom: self.zoom,
-        }
+        links
     }
 
     fn render_person(
@@ -456,16 +448,25 @@ impl GraphView {
         ix: usize,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        const OFFSCREEN_MARGIN_X: f32 = 80.;
+        const OFFSCREEN_MARGIN_Y: f32 = 40.;
+
         let person = &scene.graph.people[ix];
         let body = &layout.bodies()[ix];
         let zoom = self.zoom;
-        let x = body.pos.x * zoom + self.pan.x.as_f32();
-        let y = body.pos.y * zoom + self.pan.y.as_f32();
-        let r = body.radius * zoom;
+        let x = body.pos.x * zoom + self.pan_from_center.x.as_f32();
+        let y = body.pos.y * zoom + self.pan_from_center.y.as_f32();
+        let radius = body.radius * zoom;
 
-        // Skip people well outside the canvas.
-        let half = self.bounds.get().size.map(|s| s.as_f32() / 2.);
-        if half.width > 0. && (x.abs() > half.width + r + 80. || y.abs() > half.height + r + 40.) {
+        let half = self
+            .window_bounds
+            .get()
+            .size
+            .map(|length| length.as_f32() / 2.);
+        if half.width > 0.
+            && (x.abs() > half.width + radius + OFFSCREEN_MARGIN_X
+                || y.abs() > half.height + radius + OFFSCREEN_MARGIN_Y)
+        {
             return None;
         }
 
@@ -482,35 +483,35 @@ impl GraphView {
                     div()
                         .id(person.id.clone())
                         .absolute()
-                        .left(px(-r))
-                        .top(px(-r))
-                        .size(px(r * 2.))
+                        .left(px(-radius))
+                        .top(px(-radius))
+                        .size(px(radius * 2.))
                         .rounded_full()
                         .child(
                             avatar(&person.display_name, person.avatar.as_ref())
-                                .with_size(Size::Size(px(r * 2.))),
+                                .with_size(Size::Size(px(radius * 2.))),
                         )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event, _, cx| {
-                                this.on_person_down(ix, event, cx)
+                                this.on_person_down(ix, event, cx);
                             }),
                         )
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            this.on_person_hover(ix, *hovered, cx)
+                            this.on_person_hover(ix, *hovered, cx);
                         })),
                 )
-                .when(label_size >= MIN_LABEL_SIZE, |this| {
+                .when(label_size >= MIN_READABLE_LABEL_SIZE, |this| {
                     this.child(
                         div()
                             .absolute()
-                            .top(px(r + 4. * zoom))
+                            .top(px(radius + 4. * zoom))
                             .left(px(-label_width / 2.))
                             .w(px(label_width))
                             .text_center()
                             .text_size(px(label_size))
                             .line_height(px(label_size * 1.3))
-                            .when(self.is_ringed(ix), |this| this.font_semibold())
+                            .when(self.is_ringed(ix), StyledExt::font_semibold)
                             .text_color(cx.theme().foreground)
                             .truncate()
                             .child(person.display_name.clone()),
@@ -525,80 +526,26 @@ impl GraphView {
         if self.drag.is_some() {
             return None;
         }
-        let person = &scene.graph.people[ix];
         let body = &layout.bodies()[ix];
-        let center = self.bounds.get().center();
+        let center = self.window_bounds.get().center();
         let anchor = point(
-            center.x + self.pan.x + px((body.pos.x + body.radius) * self.zoom + 10.),
-            center.y + self.pan.y + px((body.pos.y - body.radius) * self.zoom),
+            center.x + self.pan_from_center.x + px((body.pos.x + body.radius) * self.zoom + 10.),
+            center.y + self.pan_from_center.y + px((body.pos.y - body.radius) * self.zoom),
         );
-        let group = scene.groups.of_person[ix];
-        let theme = cx.theme();
-
-        let card = v_flex()
-            .min_w_48()
-            .max_w_72()
-            .px_3()
-            .py_2()
-            .gap_1()
-            .bg(theme.popover)
-            .text_color(theme.popover_foreground)
-            .border_1()
-            .border_color(theme.border)
-            .rounded(theme.radius_lg)
-            .shadow_lg()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .truncate()
-                            .child(person.display_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .truncate()
-                            .child(format!("@{}", person.username)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        div()
-                            .flex_none()
-                            .size_2()
-                            .rounded_full()
-                            .bg(scene.group_color(group, cx)),
-                    )
-                    .child(div().truncate().child(scene.group_label(group)))
-                    .child("·")
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(count_label(person.mutuals.len(), "mutual friend")),
-                    ),
-            );
 
         Some(
             deferred(
                 anchored()
                     .position(anchor)
                     .snap_to_window_with_margin(px(8.))
-                    .child(card),
+                    .child(render_hover_card_content(scene, ix, cx)),
             )
             .with_priority(1)
             .into_any_element(),
         )
     }
 
-    fn render_zoom_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_zoom_controls(cx: &mut Context<Self>) -> AnyElement {
         let surface = cx.theme().popover;
         let border = cx.theme().border;
         v_flex()
@@ -612,7 +559,6 @@ impl GraphView {
             .border_color(border)
             .rounded(cx.theme().radius_lg)
             .shadow_sm()
-            // Presses here must not start a pan.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 Button::new("zoom-in")
@@ -641,7 +587,7 @@ impl GraphView {
                     .icon(IconName::Maximize)
                     .tooltip("Fit everyone in view")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.camera = Camera::Follow;
+                        this.camera = Camera::FollowEveryone;
                         cx.notify();
                     })),
             )
@@ -649,7 +595,62 @@ impl GraphView {
     }
 }
 
-/// "1 mutual friend", "3 mutual friends".
+fn render_hover_card_content(scene: &Scene, ix: usize, cx: &App) -> impl IntoElement {
+    let person = &scene.graph.people[ix];
+    let group = scene.groups.of_person[ix];
+    let theme = cx.theme();
+    v_flex()
+        .min_w_48()
+        .max_w_72()
+        .px_3()
+        .py_2()
+        .gap_1()
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .border_1()
+        .border_color(theme.border)
+        .rounded(theme.radius_lg)
+        .shadow_lg()
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .truncate()
+                        .child(person.display_name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .truncate()
+                        .child(format!("@{}", person.username)),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_1p5()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(
+                    div()
+                        .flex_none()
+                        .size_2()
+                        .rounded_full()
+                        .bg(scene.group_color(group, cx)),
+                )
+                .child(div().truncate().child(scene.group_label(group)))
+                .child("·")
+                .child(
+                    div()
+                        .flex_none()
+                        .child(count_label(person.mutuals.len(), "mutual friend")),
+                ),
+        )
+}
+
 pub fn count_label(count: usize, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
@@ -658,6 +659,12 @@ struct Outline {
     color: Hsla,
     start: Vec2,
     segments: Vec<hull::Segment>,
+}
+
+struct Link {
+    from: Vec2,
+    to: Vec2,
+    emphasized: bool,
 }
 
 struct Disc {
@@ -670,29 +677,38 @@ struct Disc {
 
 struct PaintData {
     outlines: Vec<Outline>,
-    /// Link endpoints, and whether the link is emphasized.
-    links: Vec<(Vec2, Vec2, bool)>,
+    links: Vec<Link>,
     discs: Vec<Disc>,
     link_color: Hsla,
     selected_link_color: Hsla,
     has_selection: bool,
-    pan: Point<Pixels>,
+    pan_from_center: Point<Pixels>,
     zoom: f32,
 }
 
 impl PaintData {
     fn paint(self, bounds: Bounds<Pixels>, window: &mut Window) {
-        let origin = bounds.center() + self.pan;
+        let origin = bounds.center() + self.pan_from_center;
         let zoom = self.zoom;
-        let screen = |p: Vec2| point(origin.x + px(p.x * zoom), origin.y + px(p.y * zoom));
+        let screen =
+            |world: Vec2| point(origin.x + px(world.x * zoom), origin.y + px(world.y * zoom));
+        self.paint_outlines(&screen, window);
+        self.paint_links(&screen, window);
+        self.paint_discs(&screen, window);
+    }
 
+    fn paint_outlines(&self, screen: &impl Fn(Vec2) -> Point<Pixels>, window: &mut Window) {
         for outline in &self.outlines {
             let mut fill = PathBuilder::fill();
             let mut stroke = PathBuilder::stroke(px(1.));
             for builder in [&mut fill, &mut stroke] {
                 builder.move_to(screen(outline.start));
-                for &(c1, c2, to) in &outline.segments {
-                    builder.cubic_bezier_to(screen(to), screen(c1), screen(c2));
+                for &(first_control, second_control, to) in &outline.segments {
+                    builder.cubic_bezier_to(
+                        screen(to),
+                        screen(first_control),
+                        screen(second_control),
+                    );
                 }
                 builder.close();
             }
@@ -703,24 +719,26 @@ impl PaintData {
                 window.paint_path(path, outline.color.opacity(0.35));
             }
         }
+    }
 
-        let link_width = px((0.9 * zoom).clamp(0.6, 2.));
-        for strong in [false, true] {
-            let mut builder = PathBuilder::stroke(if strong && self.has_selection {
+    fn paint_links(&self, screen: &impl Fn(Vec2) -> Point<Pixels>, window: &mut Window) {
+        let link_width = px((0.9 * self.zoom).clamp(0.6, 2.));
+        for emphasized in [false, true] {
+            let mut builder = PathBuilder::stroke(if emphasized && self.has_selection {
                 link_width * 1.5
             } else {
                 link_width
             });
             let mut any = false;
-            for &(a, b, is_strong) in &self.links {
-                if is_strong == strong {
-                    builder.move_to(screen(a));
-                    builder.line_to(screen(b));
+            for link in &self.links {
+                if link.emphasized == emphasized {
+                    builder.move_to(screen(link.from));
+                    builder.line_to(screen(link.to));
                     any = true;
                 }
             }
             if any && let Ok(path) = builder.build() {
-                let color = match (strong, self.has_selection) {
+                let color = match (emphasized, self.has_selection) {
                     (true, true) => self.selected_link_color.opacity(0.6),
                     (true, false) => self.link_color.opacity(0.35),
                     (false, _) => self.link_color.opacity(0.08),
@@ -728,26 +746,27 @@ impl PaintData {
                 window.paint_path(path, color);
             }
         }
+    }
 
+    fn paint_discs(&self, screen: &impl Fn(Vec2) -> Point<Pixels>, window: &mut Window) {
         for disc in &self.discs {
             let center = screen(disc.center);
             let alpha = if disc.dimmed { DIMMED_OPACITY } else { 1. };
             if disc.ringed {
-                let r = px(disc.radius * zoom + 5.);
+                let ring_radius = px(disc.radius * self.zoom + 5.);
                 window.paint_quad(quad(
-                    Bounds::centered_at(center, size(r * 2., r * 2.)),
-                    r,
+                    Bounds::centered_at(center, size(ring_radius * 2., ring_radius * 2.)),
+                    ring_radius,
                     disc.color.opacity(0.18),
                     px(2.),
                     disc.color,
                     BorderStyle::Solid,
                 ));
             }
-            // A colored rim behind the avatar shows the person's group.
-            let r = px(disc.radius * zoom + 2.);
+            let group_rim_radius = px(disc.radius * self.zoom + 2.);
             window.paint_quad(quad(
-                Bounds::centered_at(center, size(r * 2., r * 2.)),
-                r,
+                Bounds::centered_at(center, size(group_rim_radius * 2., group_rim_radius * 2.)),
+                group_rim_radius,
                 disc.color.opacity(alpha),
                 px(0.),
                 transparent_black(),
@@ -776,22 +795,21 @@ impl Render for GraphView {
             .filter_map(|ix| self.render_person(scene, layout, ix, cx))
             .collect();
         let hover_card = self.render_hover_card(scene, layout, cx);
-        let zoom_controls = self.render_zoom_controls(cx);
-        let bounds = self.bounds.clone();
+        let zoom_controls = Self::render_zoom_controls(cx);
+        let window_bounds = self.window_bounds.clone();
         let view = cx.entity().downgrade();
         let dragging = self.drag.is_some_and(|drag| match drag {
             Drag::Pan { moved, .. } | Drag::Person { moved, .. } => moved,
         });
 
-        root.when(dragging, |this| this.cursor_grabbing())
+        root.when(dragging, Styled::cursor_grabbing)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_background_down))
             .on_scroll(cx.listener(Self::on_wheel))
             .child(
                 canvas(
-                    move |canvas_bounds, _, _| bounds.set(canvas_bounds),
+                    move |canvas_bounds, _, _| window_bounds.set(canvas_bounds),
                     move |canvas_bounds, (), window, _| {
                         paint_data.paint(canvas_bounds, window);
-                        // Drags continue outside the canvas, so listen window-wide.
                         let move_view = view.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                             if phase == DispatchPhase::Bubble {
@@ -802,7 +820,7 @@ impl Render for GraphView {
                         });
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                                view.update(cx, |this, cx| this.on_pointer_up(cx)).ok();
+                                view.update(cx, Self::on_pointer_up).ok();
                             }
                         });
                     },

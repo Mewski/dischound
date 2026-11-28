@@ -1,33 +1,43 @@
-# Dischound
+# dischound
 
-A desktop app that maps your Discord friends: who among them know each other, how they cluster, and which servers you share. Built in Rust with [GPUI](https://www.gpui.rs) through [GPUI Kit](https://gpui-kit.com).
+A desktop app that maps your Discord friends: who among them know each other, how they cluster,
+and which servers you share. Written in Rust on [GPUI](https://www.gpui.rs) through
+[GPUI Kit](https://gpui-kit.com). A small [Vesktop plugin](plugin/README.md) collects the data
+through Discord's own client and streams it to the app; your token is never read.
 
-Data comes from a small [Vesktop plugin](plugin/README.md) that reads your friends through Discord's own client and streams them to the app on this computer. Your token is never read.
+## Features
 
-## Run
+- Force-directed graph of your friends that fills in live while they are collected.
+- Clusters found from mutual friends (Louvain), named after their best-connected member, or
+  groups by the server each friend shares with the most of your friends.
+- Inspector for any friend: their cluster, mutual friends and shared servers.
+- Search with step-through matches, hide and show groups, pan, zoom and drag.
+- Light and dark themes; the last collection is saved and reopened on launch.
 
-Requires a recent stable Rust toolchain.
+## Quick start
+
+Requirements: [rustup](https://rustup.rs). The toolchain pinned in `rust-toolchain.toml` installs
+on first use.
 
 ```sh
 cargo run --release
 ```
 
-Then install the plugin and click **Collect friend graph** in its settings. The graph fills in live while friends are collected. The last collection is saved and reopened on the next launch.
+Then [install the plugin](plugin/README.md) in Vesktop and click **Collect friend graph** in its
+settings. The app listens on `127.0.0.1:7331`; set `DISCHOUND_PORT` to use another port and set the
+same port in the plugin.
 
-## Using the graph
+| Key | Does |
+| --- | --- |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd> | search friends |
+| <kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd> | next / previous match |
+| <kbd>Esc</kbd> | clear the selection, then the search |
 
-- **Clusters** groups friends by who knows whom (Louvain community detection). Clusters are named after their best-connected member. Larger avatars are friends whose mutual friends span several clusters.
-- **Servers** groups each friend under the shared server they have in common with the most of your friends.
-- Click a cluster in the legend to hide or show it.
-- Click a friend to see their mutual friends and shared servers. Click someone in that list to jump to them.
-- Drag to pan, scroll to zoom, and drag a friend to move them. **Fit everyone in view** brings the whole graph back.
-- <kbd>Ctrl</kbd>+<kbd>F</kbd> searches by name. <kbd>Enter</kbd> and <kbd>Shift</kbd>+<kbd>Enter</kbd> step through the matches. <kbd>Esc</kbd> clears the selection, then the search.
+## Development
 
-## Details
-
-- The app listens on `127.0.0.1:7331`. To use another port, set `DISCHOUND_PORT` before starting the app, and set the same port in the plugin.
-- Saved data lives in your data directory under `Dischound/state.json` (for example `%APPDATA%\Dischound` on Windows).
+[AGENTS.md](AGENTS.md) holds the rules of the tree, the commands and the checks.
 
 ## License
 
-The app is licensed under the MIT License. See [LICENSE](LICENSE). The plugin in `plugin/` is built into Vencord and carries Vencord's GPL-3.0-or-later header.
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details. The plugin in
+`plugin/` is built into Vencord and carries Vencord's GPL-3.0-or-later header.

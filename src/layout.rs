@@ -1,15 +1,3 @@
-//! Force-directed layout for the friend graph.
-//!
-//! Follows d3-force's model (velocity Verlet with an exponentially cooling
-//! `alpha`) with forces tuned for friend networks: links between mutual
-//! friends, repulsion between everyone, collision by node radius, a weak pull
-//! to the origin, and a pull toward each group's centroid with a push away
-//! from other groups so clusters separate.
-//!
-//! The layout is rebuilt whenever new data streams in. People who were already
-//! placed keep their position, and newcomers start next to the mutual friends
-//! they have on screen, so the picture grows in place instead of resetting.
-
 use std::collections::HashMap;
 
 use gpui_kit::SharedString;
@@ -17,15 +5,12 @@ use gpui_kit::SharedString;
 use crate::graph::{FriendGraph, Grouping, Groups};
 
 const ALPHA_MIN: f32 = 0.001;
-/// Cools from 1 to `ALPHA_MIN` in 300 ticks, as d3 does.
-const ALPHA_DECAY: f32 = 0.022_76;
-/// Fraction of velocity lost per tick.
-const VELOCITY_DECAY: f32 = 0.4;
+const ALPHA_DECAY_PER_TICK: f32 = 0.022_76;
+const VELOCITY_DECAY_PER_TICK: f32 = 0.4;
 const CHARGE: f32 = -200.;
 const CHARGE_RANGE: f32 = 400.;
 const CENTER_PULL: f32 = 0.02;
-/// Extra space kept around each node so labels do not collide.
-const COLLIDE_PADDING: f32 = 14.;
+const LABEL_COLLIDE_PADDING: f32 = 14.;
 const PHYLLOTAXIS_RADIUS: f32 = 10.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -54,8 +39,7 @@ struct Link {
     target: usize,
     distance: f32,
     strength: f32,
-    /// Share of the correction applied to the source, from relative degree.
-    bias: f32,
+    source_share: f32,
 }
 
 pub struct Layout {
@@ -64,12 +48,10 @@ pub struct Layout {
     alpha: f32,
     alpha_target: f32,
     cluster_pull: f32,
-    /// Reused per tick: (sum x, sum y, count) per group.
-    centroids: Vec<(f32, f32, f32)>,
+    centroid_sums: Vec<(f32, f32, f32)>,
 }
 
 impl Layout {
-    /// Lays out `graph`, keeping positions from `previous` (by person id).
     pub fn new(
         graph: &FriendGraph,
         groups: &Groups,
@@ -89,26 +71,24 @@ impl Layout {
             })
             .collect();
 
-        // Newcomers go next to their placed mutual friends; with none placed,
-        // on a sunflower spiral around the origin, which spreads them evenly
-        // and deterministically.
         let placed: Vec<bool> = graph
             .people
             .iter()
             .map(|person| previous.contains_key(&person.id))
             .collect();
-        let kept = placed.iter().filter(|p| **p).count();
+        let kept = placed.iter().filter(|is_placed| **is_placed).count();
         for (ix, person) in graph.people.iter().enumerate() {
             if placed[ix] {
                 continue;
             }
-            let (sum, count) = person.mutuals.iter().filter(|&&m| placed[m]).fold(
-                (Vec2::default(), 0.),
-                |(sum, count), &m| {
-                    let pos = bodies[m].pos;
+            let (sum, count) = person
+                .mutuals
+                .iter()
+                .filter(|&&mutual| placed[mutual])
+                .fold((Vec2::default(), 0.), |(sum, count), &mutual| {
+                    let pos = bodies[mutual].pos;
                     (Vec2::new(sum.x + pos.x, sum.y + pos.y), count + 1.)
-                },
-            );
+                });
             let spiral = phyllotaxis(ix);
             bodies[ix].pos = if count > 0. {
                 let jitter = 0.25;
@@ -126,7 +106,7 @@ impl Layout {
             let degree: Vec<f32> = graph
                 .people
                 .iter()
-                .map(|p| p.mutuals.len().max(1) as f32)
+                .map(|person| person.mutuals.len().max(1) as f32)
                 .collect();
             for &(source, target) in &graph.links {
                 let same_group = bodies[source].group == bodies[target].group;
@@ -135,17 +115,13 @@ impl Layout {
                     target,
                     distance: if same_group { 90. } else { 200. },
                     strength: if same_group { 0.3 } else { 0.02 },
-                    bias: degree[source] / (degree[source] + degree[target]),
+                    source_share: degree[source] / (degree[source] + degree[target]),
                 });
             }
         }
 
-        // A mostly known layout only needs to settle the changes.
-        let alpha = if bodies.is_empty() || kept * 2 < bodies.len() {
-            1.
-        } else {
-            0.5
-        };
+        let mostly_new = bodies.is_empty() || kept * 2 < bodies.len();
+        let alpha = if mostly_new { 1. } else { 0.5 };
 
         Self {
             bodies,
@@ -156,7 +132,7 @@ impl Layout {
                 Grouping::MutualFriends => 0.04,
                 Grouping::Servers => 0.15,
             },
-            centroids: Vec::new(),
+            centroid_sums: Vec::new(),
         }
     }
 
@@ -173,13 +149,10 @@ impl Layout {
             .collect()
     }
 
-    /// Whether the layout has cooled down and stopped moving.
     pub fn is_settled(&self) -> bool {
         self.alpha < ALPHA_MIN && self.alpha_target < ALPHA_MIN
     }
 
-    /// Holds a person at `pos` (while dragged) and keeps the layout warm so
-    /// neighbours follow.
     pub fn pin(&mut self, ix: usize, pos: Vec2) {
         self.bodies[ix].pinned = Some(pos);
         self.alpha_target = 0.3;
@@ -192,7 +165,7 @@ impl Layout {
     }
 
     pub fn tick(&mut self) {
-        self.alpha += (self.alpha_target - self.alpha) * ALPHA_DECAY;
+        self.alpha += (self.alpha_target - self.alpha) * ALPHA_DECAY_PER_TICK;
         let alpha = self.alpha;
 
         self.apply_links(alpha);
@@ -202,68 +175,64 @@ impl Layout {
         self.apply_collision();
 
         for body in &mut self.bodies {
-            match body.pinned {
-                Some(pos) => {
-                    body.pos = pos;
-                    body.vel = Vec2::default();
-                }
-                None => {
-                    body.vel.x *= 1. - VELOCITY_DECAY;
-                    body.vel.y *= 1. - VELOCITY_DECAY;
-                    body.pos.x += body.vel.x;
-                    body.pos.y += body.vel.y;
-                }
+            if let Some(pos) = body.pinned {
+                body.pos = pos;
+                body.vel = Vec2::default();
+            } else {
+                body.vel.x *= 1. - VELOCITY_DECAY_PER_TICK;
+                body.vel.y *= 1. - VELOCITY_DECAY_PER_TICK;
+                body.pos.x += body.vel.x;
+                body.pos.y += body.vel.y;
             }
         }
     }
 
     fn apply_links(&mut self, alpha: f32) {
         for link in &self.links {
-            let (s, t) = (&self.bodies[link.source], &self.bodies[link.target]);
-            let mut dx = t.pos.x + t.vel.x - s.pos.x - s.vel.x;
-            let mut dy = t.pos.y + t.vel.y - s.pos.y - s.vel.y;
+            let source = &self.bodies[link.source];
+            let target = &self.bodies[link.target];
+            let mut dx = target.pos.x + target.vel.x - source.pos.x - source.vel.x;
+            let mut dy = target.pos.y + target.vel.y - source.pos.y - source.vel.y;
             if dx == 0. && dy == 0. {
                 dx = jiggle(link.source);
                 dy = jiggle(link.target);
             }
-            let len = (dx * dx + dy * dy).sqrt();
-            let k = (len - link.distance) / len * alpha * link.strength;
-            dx *= k;
-            dy *= k;
-            let t = &mut self.bodies[link.target];
-            t.vel.x -= dx * link.bias;
-            t.vel.y -= dy * link.bias;
-            let s = &mut self.bodies[link.source];
-            s.vel.x += dx * (1. - link.bias);
-            s.vel.y += dy * (1. - link.bias);
+            let length = (dx * dx + dy * dy).sqrt();
+            let correction = (length - link.distance) / length * alpha * link.strength;
+            dx *= correction;
+            dy *= correction;
+            let target = &mut self.bodies[link.target];
+            target.vel.x -= dx * link.source_share;
+            target.vel.y -= dy * link.source_share;
+            let source = &mut self.bodies[link.source];
+            source.vel.x += dx * (1. - link.source_share);
+            source.vel.y += dy * (1. - link.source_share);
         }
     }
 
-    /// Pairwise repulsion within `CHARGE_RANGE`. Friend lists are capped at
-    /// 1000 by Discord, which keeps the quadratic loop cheap.
     fn apply_charge(&mut self, alpha: f32) {
         let n = self.bodies.len();
         for i in 0..n {
             for j in (i + 1)..n {
-                let (a, b) = (self.bodies[i].pos, self.bodies[j].pos);
-                let mut dx = b.x - a.x;
-                let mut dy = b.y - a.y;
-                let mut d2 = dx * dx + dy * dy;
-                if d2 >= CHARGE_RANGE * CHARGE_RANGE {
+                let first = self.bodies[i].pos;
+                let second = self.bodies[j].pos;
+                let mut dx = second.x - first.x;
+                let mut dy = second.y - first.y;
+                let mut distance_squared = dx * dx + dy * dy;
+                if distance_squared >= CHARGE_RANGE * CHARGE_RANGE {
                     continue;
                 }
-                if d2 == 0. {
+                if distance_squared == 0. {
                     dx = jiggle(i + j);
                     dy = jiggle(i * 31 + j);
-                    d2 = dx * dx + dy * dy;
+                    distance_squared = dx * dx + dy * dy;
                 }
-                // Avoid huge kicks between nearly overlapping nodes.
-                let d2 = d2.max(1.);
-                let w = CHARGE * alpha / d2;
-                self.bodies[i].vel.x += dx * w;
-                self.bodies[i].vel.y += dy * w;
-                self.bodies[j].vel.x -= dx * w;
-                self.bodies[j].vel.y -= dy * w;
+                let softened_distance_squared = distance_squared.max(1.);
+                let force = CHARGE * alpha / softened_distance_squared;
+                self.bodies[i].vel.x += dx * force;
+                self.bodies[i].vel.y += dy * force;
+                self.bodies[j].vel.x -= dx * force;
+                self.bodies[j].vel.y -= dy * force;
             }
         }
     }
@@ -276,80 +245,78 @@ impl Layout {
     }
 
     fn apply_clusters(&mut self, alpha: f32) {
-        self.centroids.clear();
+        self.centroid_sums.clear();
         for body in &self.bodies {
             let Some(group) = body.group else { continue };
-            if self.centroids.len() <= group {
-                self.centroids.resize(group + 1, (0., 0., 0.));
+            if self.centroid_sums.len() <= group {
+                self.centroid_sums.resize(group + 1, (0., 0., 0.));
             }
-            let c = &mut self.centroids[group];
-            c.0 += body.pos.x;
-            c.1 += body.pos.y;
-            c.2 += 1.;
+            let centroid = &mut self.centroid_sums[group];
+            centroid.0 += body.pos.x;
+            centroid.1 += body.pos.y;
+            centroid.2 += 1.;
         }
-        for c in &mut self.centroids {
-            if c.2 > 0. {
-                c.0 /= c.2;
-                c.1 /= c.2;
+        for centroid in &mut self.centroid_sums {
+            if centroid.2 > 0. {
+                centroid.0 /= centroid.2;
+                centroid.1 /= centroid.2;
             }
         }
 
         for body in &mut self.bodies {
             let Some(group) = body.group else { continue };
-            let (cx, cy, _) = self.centroids[group];
+            let (cx, cy, _) = self.centroid_sums[group];
             body.vel.x += (cx - body.pos.x) * alpha * self.cluster_pull;
             body.vel.y += (cy - body.pos.y) * alpha * self.cluster_pull;
-            for (other, &(ox, oy, count)) in self.centroids.iter().enumerate() {
+            for (other, &(ox, oy, count)) in self.centroid_sums.iter().enumerate() {
                 if other == group || count == 0. {
                     continue;
                 }
                 let dx = body.pos.x - ox;
                 let dy = body.pos.y - oy;
-                let dist = (dx * dx + dy * dy).sqrt().max(1.);
-                let push = count * alpha * 3. / dist;
-                body.vel.x += dx / dist * push;
-                body.vel.y += dy / dist * push;
+                let distance = (dx * dx + dy * dy).sqrt().max(1.);
+                let push = count * alpha * 3. / distance;
+                body.vel.x += dx / distance * push;
+                body.vel.y += dy / distance * push;
             }
         }
     }
 
-    /// Separates overlapping nodes, using next-tick positions as d3 does.
     fn apply_collision(&mut self) {
         let n = self.bodies.len();
         for i in 0..n {
             for j in (i + 1)..n {
-                let (a, b) = (&self.bodies[i], &self.bodies[j]);
-                let ra = a.radius + COLLIDE_PADDING;
-                let rb = b.radius + COLLIDE_PADDING;
-                let r = ra + rb;
-                let mut dx = (a.pos.x + a.vel.x) - (b.pos.x + b.vel.x);
-                let mut dy = (a.pos.y + a.vel.y) - (b.pos.y + b.vel.y);
-                let mut d2 = dx * dx + dy * dy;
-                if d2 >= r * r {
+                let first = &self.bodies[i];
+                let second = &self.bodies[j];
+                let radius_a = first.radius + LABEL_COLLIDE_PADDING;
+                let radius_b = second.radius + LABEL_COLLIDE_PADDING;
+                let min_distance = radius_a + radius_b;
+                let mut dx = (first.pos.x + first.vel.x) - (second.pos.x + second.vel.x);
+                let mut dy = (first.pos.y + first.vel.y) - (second.pos.y + second.vel.y);
+                let mut distance_squared = dx * dx + dy * dy;
+                if distance_squared >= min_distance * min_distance {
                     continue;
                 }
-                if d2 == 0. {
+                if distance_squared == 0. {
                     dx = jiggle(i + j);
                     dy = jiggle(i * 17 + j);
-                    d2 = dx * dx + dy * dy;
+                    distance_squared = dx * dx + dy * dy;
                 }
-                let d = d2.sqrt();
-                let k = (r - d) / d;
-                dx *= k;
-                dy *= k;
-                // The smaller node moves more.
-                let share = rb * rb / (ra * ra + rb * rb);
-                self.bodies[i].vel.x += dx * share;
-                self.bodies[i].vel.y += dy * share;
-                self.bodies[j].vel.x -= dx * (1. - share);
-                self.bodies[j].vel.y -= dy * (1. - share);
+                let distance = distance_squared.sqrt();
+                let overlap = (min_distance - distance) / distance;
+                dx *= overlap;
+                dy *= overlap;
+                let smaller_moves_more_share =
+                    radius_b * radius_b / (radius_a * radius_a + radius_b * radius_b);
+                self.bodies[i].vel.x += dx * smaller_moves_more_share;
+                self.bodies[i].vel.y += dy * smaller_moves_more_share;
+                self.bodies[j].vel.x -= dx * (1. - smaller_moves_more_share);
+                self.bodies[j].vel.y -= dy * (1. - smaller_moves_more_share);
             }
         }
     }
 }
 
-/// World-space radius of a person's node: larger for strong bridges when
-/// grouping by mutual friends.
 pub fn node_radius(groups: &Groups, ix: usize) -> f32 {
     match groups.grouping {
         Grouping::MutualFriends => 12. + groups.bridge[ix] * 10.,
@@ -364,7 +331,6 @@ fn phyllotaxis(ix: usize) -> Vec2 {
     Vec2::new(radius * angle.cos(), radius * angle.sin())
 }
 
-/// A tiny deterministic offset to separate coincident points.
 fn jiggle(seed: usize) -> f32 {
     ((seed as f32 * 12.9898).sin() * 43_758.547).fract() * 1e-3 + 1e-4
 }
@@ -383,7 +349,7 @@ mod tests {
                     username: id.to_string(),
                     display_name: None,
                     avatar: None,
-                    mutuals: mutuals.iter().map(|m| m.to_string()).collect(),
+                    mutuals: mutuals.iter().map(ToString::to_string).collect(),
                     guilds: Vec::new(),
                 })
                 .collect(),
@@ -401,6 +367,10 @@ mod tests {
         ticks
     }
 
+    fn distance(from: Vec2, to: Vec2) -> f32 {
+        ((from.x - to.x).powi(2) + (from.y - to.y).powi(2)).sqrt()
+    }
+
     #[test]
     fn settles_without_overlaps() {
         let graph = FriendGraph::from_snapshot(&snapshot(&[
@@ -415,11 +385,14 @@ mod tests {
         settle(&mut layout);
 
         let bodies = layout.bodies();
-        for (i, a) in bodies.iter().enumerate() {
-            assert!(a.pos.x.is_finite() && a.pos.y.is_finite());
-            for b in &bodies[i + 1..] {
-                let d = ((a.pos.x - b.pos.x).powi(2) + (a.pos.y - b.pos.y).powi(2)).sqrt();
-                assert!(d > a.radius + b.radius, "nodes overlap at distance {d}");
+        for (i, first) in bodies.iter().enumerate() {
+            assert!(first.pos.x.is_finite() && first.pos.y.is_finite());
+            for second in &bodies[i + 1..] {
+                let gap = distance(first.pos, second.pos);
+                assert!(
+                    gap > first.radius + second.radius,
+                    "nodes overlap at distance {gap}"
+                );
             }
         }
     }
@@ -443,11 +416,9 @@ mod tests {
 
         assert_eq!(layout.bodies()[0].pos, before[&SharedString::from("a")]);
         assert_eq!(layout.bodies()[1].pos, before[&SharedString::from("b")]);
-        // The newcomer starts next to its one placed mutual friend.
-        let a = layout.bodies()[0].pos;
-        let c = layout.bodies()[2].pos;
-        assert!(((a.x - c.x).powi(2) + (a.y - c.y).powi(2)).sqrt() < 20.);
-        // Mostly known layouts only reheat partway.
+        let placed_friend = layout.bodies()[0].pos;
+        let newcomer = layout.bodies()[2].pos;
+        assert!(distance(placed_friend, newcomer) < 20.);
         assert_eq!(layout.alpha, 0.5);
     }
 

@@ -1,23 +1,22 @@
-//! Rounded outlines drawn around groups of people.
-
 use crate::layout::Vec2;
 
-/// Points around one node and its name label, so a group outline encloses both.
+const CONTROL_POINT_EPSILON: f32 = 1e-6;
+
 pub fn node_outline_points(center: Vec2, radius: f32, label_chars: usize, out: &mut Vec<Vec2>) {
     const PADDING: f32 = 10.;
-    let r = radius + PADDING;
+    let padded_radius = radius + PADDING;
     let label_bottom = radius + 22. + PADDING;
-    let label_half_width = r.max(label_chars as f32 * 2.7 + PADDING);
+    let label_half_width = padded_radius.max(label_chars as f32 * 2.7 + PADDING);
     for step in 0..8 {
         let angle = step as f32 * std::f32::consts::FRAC_PI_4;
-        let y = center.y + angle.sin() * r;
-        // The lower half stretches down to cover the label.
-        let y = if angle > 0. && angle < std::f32::consts::PI {
-            y.max(center.y + label_bottom)
+        let circle_y = center.y + angle.sin() * padded_radius;
+        let is_lower_half = angle > 0. && angle < std::f32::consts::PI;
+        let y = if is_lower_half {
+            circle_y.max(center.y + label_bottom)
         } else {
-            y
+            circle_y
         };
-        out.push(Vec2::new(center.x + angle.cos() * r, y));
+        out.push(Vec2::new(center.x + angle.cos() * padded_radius, y));
     }
     out.push(Vec2::new(
         center.x - label_half_width,
@@ -29,38 +28,36 @@ pub fn node_outline_points(center: Vec2, radius: f32, label_chars: usize, out: &
     ));
 }
 
-/// Convex hull by Andrew's monotone chain, counter-clockwise. Sorts `points`.
 pub fn convex_hull(points: &mut [Vec2]) -> Vec<Vec2> {
-    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    points.sort_by(|left, right| left.x.total_cmp(&right.x).then(left.y.total_cmp(&right.y)));
     if points.len() < 3 {
         return points.to_vec();
     }
-    let cross = |o: Vec2, a: Vec2, b: Vec2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let cross = |origin: Vec2, first: Vec2, second: Vec2| {
+        (first.x - origin.x) * (second.y - origin.y) - (first.y - origin.y) * (second.x - origin.x)
+    };
     let mut hull: Vec<Vec2> = Vec::with_capacity(points.len() * 2);
-    for &p in points.iter() {
-        while hull.len() >= 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0. {
+    for &point in points.iter() {
+        while hull.len() >= 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], point) <= 0. {
             hull.pop();
         }
-        hull.push(p);
+        hull.push(point);
     }
     let lower_len = hull.len() + 1;
-    for &p in points.iter().rev().skip(1) {
-        while hull.len() >= lower_len && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.
+    for &point in points.iter().rev().skip(1) {
+        while hull.len() >= lower_len
+            && cross(hull[hull.len() - 2], hull[hull.len() - 1], point) <= 0.
         {
             hull.pop();
         }
-        hull.push(p);
+        hull.push(point);
     }
     hull.pop();
     hull
 }
 
-/// One cubic Bézier segment of a closed curve: control points, then the end.
 pub type Segment = (Vec2, Vec2, Vec2);
 
-/// Smooths a closed polygon into cubic segments with a centripetal
-/// Catmull–Rom spline, which passes through every point without loops or
-/// cusps. The curve starts at `points[0]`.
 pub fn smooth_closed(points: &[Vec2]) -> Vec<Segment> {
     let n = points.len();
     if n < 3 {
@@ -68,45 +65,53 @@ pub fn smooth_closed(points: &[Vec2]) -> Vec<Segment> {
     }
     (0..n)
         .map(|i| {
-            let p0 = points[(i + n - 1) % n];
-            let p1 = points[i];
-            let p2 = points[(i + 1) % n];
-            let p3 = points[(i + 2) % n];
-            let (c1, c2) = catmull_rom_controls(p0, p1, p2, p3);
-            (c1, c2, p2)
+            let before = points[(i + n - 1) % n];
+            let start = points[i];
+            let end = points[(i + 1) % n];
+            let after = points[(i + 2) % n];
+            let (start_control, end_control) =
+                centripetal_catmull_rom_controls(before, start, end, after);
+            (start_control, end_control, end)
         })
         .collect()
 }
 
-/// Control points for the segment p1→p2, with alpha = 0.5.
-fn catmull_rom_controls(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2) -> (Vec2, Vec2) {
-    let dist = |a: Vec2, b: Vec2| ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
-    // With alpha = 0.5: l_2a = |d|, l_a = sqrt|d|.
-    let (l01_2a, l12_2a, l23_2a) = (dist(p0, p1), dist(p1, p2), dist(p2, p3));
-    let (l01_a, l12_a, l23_a) = (l01_2a.sqrt(), l12_2a.sqrt(), l23_2a.sqrt());
-    const EPSILON: f32 = 1e-6;
+fn centripetal_catmull_rom_controls(
+    before: Vec2,
+    start: Vec2,
+    end: Vec2,
+    after: Vec2,
+) -> (Vec2, Vec2) {
+    let distance =
+        |from: Vec2, to: Vec2| ((from.x - to.x).powi(2) + (from.y - to.y).powi(2)).sqrt();
+    let before_length = distance(before, start);
+    let middle_length = distance(start, end);
+    let after_length = distance(end, after);
+    let before_root = before_length.sqrt();
+    let middle_root = middle_length.sqrt();
+    let after_root = after_length.sqrt();
 
-    let c1 = if l01_a > EPSILON {
-        let a = 2. * l01_2a + 3. * l01_a * l12_a + l12_2a;
-        let n = 3. * l01_a * (l01_a + l12_a);
+    let start_control = if before_root > CONTROL_POINT_EPSILON {
+        let weight = 2. * before_length + 3. * before_root * middle_root + middle_length;
+        let divisor = 3. * before_root * (before_root + middle_root);
         Vec2::new(
-            (p1.x * a - p0.x * l12_2a + p2.x * l01_2a) / n,
-            (p1.y * a - p0.y * l12_2a + p2.y * l01_2a) / n,
+            (start.x * weight - before.x * middle_length + end.x * before_length) / divisor,
+            (start.y * weight - before.y * middle_length + end.y * before_length) / divisor,
         )
     } else {
-        p1
+        start
     };
-    let c2 = if l23_a > EPSILON {
-        let b = 2. * l23_2a + 3. * l23_a * l12_a + l12_2a;
-        let m = 3. * l23_a * (l23_a + l12_a);
+    let end_control = if after_root > CONTROL_POINT_EPSILON {
+        let weight = 2. * after_length + 3. * after_root * middle_root + middle_length;
+        let divisor = 3. * after_root * (after_root + middle_root);
         Vec2::new(
-            (p2.x * b + p1.x * l23_2a - p3.x * l12_2a) / m,
-            (p2.y * b + p1.y * l23_2a - p3.y * l12_2a) / m,
+            (end.x * weight + start.x * after_length - after.x * middle_length) / divisor,
+            (end.y * weight + start.y * after_length - after.y * middle_length) / divisor,
         )
     } else {
-        p2
+        end
     };
-    (c1, c2)
+    (start_control, end_control)
 }
 
 #[cfg(test)]

@@ -1,6 +1,3 @@
-//! The graph as currently shown: data plus the active grouping, with the
-//! names and colors groups are presented with.
-
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
@@ -18,39 +15,22 @@ pub struct Scene {
     pub graph: Rc<FriendGraph>,
     pub groups: Rc<Groups>,
     labels: Rc<Vec<SharedString>>,
-    /// Palette slot of each group. Kept stable across updates so a cluster
-    /// does not change color every time more friends stream in.
     color_slots: Rc<Vec<usize>>,
 }
 
 impl Scene {
-    /// Groups `graph`. With a `previous` scene of the same grouping, each
-    /// group keeps the color of the earlier group it shares most people with.
     pub fn new(graph: Rc<FriendGraph>, grouping: Grouping, previous: Option<&Scene>) -> Self {
         let groups = Groups::new(&graph, grouping);
         let color_slots = color_slots(&graph, &groups, previous);
         let labels = groups
-            .groups
+            .all
             .iter()
             .enumerate()
-            .map(|(ix, group)| match group.server {
-                Some(server) => graph.servers[server].name.clone(),
-                None => {
-                    // Clusters are named after the member who knows the most
-                    // people inside it.
-                    let hub = group.members.iter().copied().max_by_key(|&person| {
-                        let inside = graph.people[person]
-                            .mutuals
-                            .iter()
-                            .filter(|&&m| groups.of_person[m] == Some(ix))
-                            .count();
-                        // Earliest member wins ties.
-                        (inside, std::cmp::Reverse(person))
-                    });
-                    match hub {
-                        Some(hub) => format!("{}’s cluster", graph.people[hub].display_name).into(),
-                        None => "Empty cluster".into(),
-                    }
+            .map(|(ix, group)| {
+                if let Some(server) = group.server {
+                    graph.servers[server].name.clone()
+                } else {
+                    cluster_label(&graph, &groups, ix, &group.members)
                 }
             })
             .collect();
@@ -62,7 +42,6 @@ impl Scene {
         }
     }
 
-    /// The categorical color of a group; people without a group are muted.
     pub fn group_color(&self, group: Option<usize>, cx: &App) -> Hsla {
         match group {
             Some(group) => palette_color(self.color_slots[group], cx),
@@ -82,14 +61,12 @@ impl Scene {
         }
     }
 
-    /// How many clusters other than their own a person's mutual friends are
-    /// in. Only meaningful when grouping by mutual friends.
     pub fn clusters_linked(&self, person: usize) -> usize {
         let own = self.groups.of_person[person];
         let mut seen: Vec<usize> = self.graph.people[person]
             .mutuals
             .iter()
-            .filter_map(|&m| self.groups.of_person[m])
+            .filter_map(|&mutual| self.groups.of_person[mutual])
             .filter(|&group| Some(group) != own)
             .collect();
         seen.sort_unstable();
@@ -98,9 +75,30 @@ impl Scene {
     }
 }
 
+fn cluster_label(
+    graph: &FriendGraph,
+    groups: &Groups,
+    group: usize,
+    members: &[usize],
+) -> SharedString {
+    let hub = members.iter().copied().max_by_key(|&person| {
+        let mutuals_inside = graph.people[person]
+            .mutuals
+            .iter()
+            .filter(|&&mutual| groups.of_person[mutual] == Some(group))
+            .count();
+        let earliest_first = std::cmp::Reverse(person);
+        (mutuals_inside, earliest_first)
+    });
+    match hub {
+        Some(hub) => format!("{}’s cluster", graph.people[hub].display_name).into(),
+        None => "Empty cluster".into(),
+    }
+}
+
 fn color_slots(graph: &FriendGraph, groups: &Groups, previous: Option<&Scene>) -> Vec<usize> {
-    let Some(previous) = previous.filter(|p| p.grouping() == groups.grouping) else {
-        return (0..groups.groups.len()).collect();
+    let Some(previous) = previous.filter(|previous| previous.grouping() == groups.grouping) else {
+        return (0..groups.all.len()).collect();
     };
     let previous_slot: HashMap<&SharedString, usize> = previous
         .graph
@@ -111,9 +109,8 @@ fn color_slots(graph: &FriendGraph, groups: &Groups, previous: Option<&Scene>) -
         .collect();
 
     let mut taken: HashSet<usize> = HashSet::new();
-    let mut slots = vec![None; groups.groups.len()];
-    // Largest groups claim their previous color first.
-    for (ix, group) in groups.groups.iter().enumerate() {
+    let mut slots = vec![None; groups.all.len()];
+    for (ix, group) in groups.all.iter().enumerate() {
         let mut votes: HashMap<usize, usize> = HashMap::new();
         for &person in &group.members {
             if let Some(&slot) = previous_slot.get(&graph.people[person].id) {
@@ -133,9 +130,9 @@ fn color_slots(graph: &FriendGraph, groups: &Groups, previous: Option<&Scene>) -
         .into_iter()
         .map(|slot| {
             slot.unwrap_or_else(|| {
-                let free = (0..)
-                    .find(|s| !taken.contains(s))
-                    .expect("slots are unbounded");
+                let free = (0..=taken.len())
+                    .find(|slot| !taken.contains(slot))
+                    .unwrap_or(taken.len());
                 taken.insert(free);
                 free
             })
@@ -143,8 +140,6 @@ fn color_slots(graph: &FriendGraph, groups: &Groups, previous: Option<&Scene>) -
         .collect()
 }
 
-/// Categorical colors from the theme's base hues, so both light and dark
-/// themes keep them legible.
 fn palette_color(slot: usize, cx: &App) -> Hsla {
     let theme = cx.theme();
     let palette = [
@@ -164,8 +159,6 @@ fn palette_color(slot: usize, cx: &App) -> Hsla {
     palette[slot % palette.len()]
 }
 
-/// An avatar for a person or server, showing initials until (or unless) the
-/// image loads.
 pub fn avatar(name: &SharedString, image_url: Option<&SharedString>) -> Avatar {
     let avatar = Avatar::new().name(name.clone());
     match image_url {
@@ -188,7 +181,7 @@ mod tests {
                     username: id.to_string(),
                     display_name: None,
                     avatar: None,
-                    mutuals: mutuals.iter().map(|m| m.to_string()).collect(),
+                    mutuals: mutuals.iter().map(ToString::to_string).collect(),
                     guilds: Vec::new(),
                 })
                 .collect(),
@@ -198,7 +191,6 @@ mod tests {
 
     #[test]
     fn clusters_keep_their_color_when_ranks_change() {
-        // A large triangle and a small pair.
         let before = Scene::new(
             graph(&[
                 ("a", &["b", "c"]),
@@ -213,7 +205,6 @@ mod tests {
         let triangle_slot = before.color_slots[before.groups.of_person[0].unwrap()];
         let pair_slot = before.color_slots[before.groups.of_person[3].unwrap()];
 
-        // The pair grows past the triangle, so the group order flips.
         let after = Scene::new(
             graph(&[
                 ("a", &["b", "c"]),
