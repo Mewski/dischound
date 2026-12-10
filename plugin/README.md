@@ -8,7 +8,23 @@ For every friend: username, display name, avatar, mutual friends, and mutual ser
 
 ## Installing
 
-Custom plugins require building Vencord from source. You need [git](https://git-scm.com/downloads), [Node.js](https://nodejs.org/en/download/) and [pnpm](https://pnpm.io/installation).
+Vencord only loads plugins that are built into it, so the plugin comes as a Vencord build that Vesktop loads instead of its own.
+
+### Download
+
+1. Download `dischound-vencord-<version>.zip` from the [latest release](https://github.com/Mewski/dischound/releases/latest) and extract it to a folder you keep.
+2. In Vesktop, go to **Vesktop Settings**, click **Open Developer Settings** at the bottom, and under **Vencord Location** press **Change** and select that folder. Fully close and restart Vesktop.
+3. In **Vencord > Plugins**, enable **Dischound**.
+
+This build does not update itself; download the new file with each release.
+
+### Nix
+
+`nix run github:Mewski/dischound#vesktop` starts Vesktop with the plugin built in. `nix build github:Mewski/dischound#vencord` builds only the Vencord folder.
+
+### From source
+
+You need [git](https://git-scm.com/downloads), [Node.js](https://nodejs.org/en/download/) and [pnpm](https://pnpm.io/installation).
 
 1. Clone Vencord and install its dependencies:
 
@@ -26,9 +42,7 @@ Custom plugins require building Vencord from source. You need [git](https://git-
    pnpm build
    ```
 
-4. Point Vesktop at your build: open Vesktop, go to **Vesktop Settings**, click **Open Developer Settings** at the bottom, and under **Vencord Location** press **Change** and select the `dist` folder inside your Vencord folder. Fully close and restart Vesktop.
-
-5. In **Vencord > Plugins**, enable **Dischound**.
+4. Select the `dist` folder inside your Vencord folder as the **Vencord Location**, as in step 2 of **Download**, and enable **Dischound**.
 
 After updating Vencord or this plugin, copy the folder again and rerun `pnpm build`, then restart Vesktop.
 

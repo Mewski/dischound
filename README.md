@@ -14,17 +14,30 @@ through Discord's own client and streams it to the app; your token is never read
 - Search with step-through matches, hide and show groups, pan, zoom and drag.
 - Light and dark themes; the last collection is saved and reopened on launch.
 
-## Quick start
+## Install
 
-Requirements: [rustup](https://rustup.rs). The toolchain pinned in `rust-toolchain.toml` installs
-on first use.
+Download the app from the [latest release](https://github.com/Mewski/dischound/releases/latest):
+
+| System | File |
+| --- | --- |
+| macOS (Apple silicon) | `dischound-<version>-aarch64-apple-darwin.zip` |
+| macOS (Intel) | `dischound-<version>-x86_64-apple-darwin.zip` |
+| Windows | `dischound-<version>-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64) | `dischound-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM) | `dischound-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+
+The builds are not signed. On macOS, run `xattr -dr com.apple.quarantine Dischound.app` once, or
+allow it under **System Settings > Privacy & Security**. On Windows, choose **More info > Run
+anyway** when SmartScreen asks.
+
+With Nix: `nix run github:Mewski/dischound`.
+
+From source, with [rustup](https://rustup.rs) (the toolchain pinned in `rust-toolchain.toml`
+installs on first use):
 
 ```sh
 cargo run --release
 ```
-
-With Nix: `nix run github:Mewski/dischound`, or `nix develop` for a shell with the toolchain, the
-libraries and the plugin's tools.
 
 Then [install the plugin](plugin/README.md) in Vesktop and click **Collect friend graph** in its
 settings. The app listens on `127.0.0.1:7331`; set `DISCHOUND_PORT` to use another port and set the

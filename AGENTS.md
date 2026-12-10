@@ -18,7 +18,8 @@ A desktop app that maps a person's Discord friends: who among them know each oth
 | `src/storage.rs` | the saved snapshot and preferences |
 | `plugin/dischound/` | the Vencord user plugin (`index.tsx` in the renderer, `native.ts` in the main process) |
 | `plugin/scripts/check.ts` | lints, typechecks and builds the plugin inside a Vencord checkout (`plugin/.vencord/`) |
-| `flake.nix` | the Nix package (`nix run`, `nix build`) and a development shell (`nix develop`) |
+| `flake.nix` | the Nix packages (`dischound`, `vencord` with the plugin built in, `vesktop` using it) and a development shell (`nix develop`) |
+| `.github/workflows/release.yml` | builds the app for each platform and the Vencord build with the plugin; publishes a GitHub release for a `v*` tag |
 
 ## Commands
 
@@ -43,6 +44,7 @@ Before every commit: `cargo fmt`, clippy with no warnings, `cargo test`, and `bu
 - The plugin never reads the Discord token; it uses Discord's own client modules (`RestAPI`, stores) and sends data only to `127.0.0.1`.
 - No backwards-compatibility machinery before the first tagged release; change the snapshot format, saved state and names freely (`storage::VERSION` drops old state).
 - Nothing is pushed without the owner's go-ahead. Commits: one line, conventional (`feat(graph): ...`, `fix(plugin): ...`, `docs: ...`).
+- Releases: set `version` in `Cargo.toml`, commit, then push a `v<version>` tag; `release.yml` refuses a tag that does not match. Run it by hand (`gh workflow run release.yml`) to build the artifacts without publishing.
 
 ## Naming
 
