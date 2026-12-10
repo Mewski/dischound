@@ -23,6 +23,9 @@ on first use.
 cargo run --release
 ```
 
+With Nix: `nix run github:Mewski/dischound`, or `nix develop` for a shell with the toolchain, the
+libraries and the plugin's tools.
+
 Then [install the plugin](plugin/README.md) in Vesktop and click **Collect friend graph** in its
 settings. The app listens on `127.0.0.1:7331`; set `DISCHOUND_PORT` to use another port and set the
 same port in the plugin.

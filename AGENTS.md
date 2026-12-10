@@ -18,6 +18,7 @@ A desktop app that maps a person's Discord friends: who among them know each oth
 | `src/storage.rs` | the saved snapshot and preferences |
 | `plugin/dischound/` | the Vencord user plugin (`index.tsx` in the renderer, `native.ts` in the main process) |
 | `plugin/scripts/check.ts` | lints, typechecks and builds the plugin inside a Vencord checkout (`plugin/.vencord/`) |
+| `flake.nix` | the Nix package (`nix run`, `nix build`) and a development shell (`nix develop`) |
 
 ## Commands
 
@@ -29,6 +30,7 @@ A desktop app that maps a person's Discord friends: who among them know each oth
 | `cargo test` | unit tests |
 | `bun run check` in `plugin/` | Vencord's own `oxlint` rules, `tsc` and build for the plugin; needs Node.js and pnpm, as Vencord does |
 | `bun run fix` in `plugin/` | the same, applying `oxlint --fix` back to `plugin/dischound/` |
+| `nix build` | builds the app the way Nix users get it; run after changing dependencies or native libraries |
 
 Before every commit: `cargo fmt`, clippy with no warnings, `cargo test`, and `bun run check` when the plugin changed. CI (`.github/workflows/ci.yml`) runs the same.
 
