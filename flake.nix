@@ -64,6 +64,13 @@
             rustc = toolchain;
           };
           linuxLibraries = linuxLibrariesFor pkgs;
+          vencord = pkgs.vencord.overrideAttrs (previous: {
+            pname = "vencord-dischound";
+            postPatch = (previous.postPatch or "") + ''
+              mkdir -p src/userplugins
+              cp -r --no-preserve=mode ${./plugin/dischound} src/userplugins/dischound
+            '';
+          });
         in
         {
           default = self.packages.${pkgs.stdenv.hostPlatform.system}.dischound;
@@ -92,6 +99,11 @@
               mainProgram = manifest.name;
               platforms = systems;
             };
+          };
+          inherit vencord;
+          vesktop = pkgs.vesktop.override {
+            withSystemVencord = true;
+            inherit vencord;
           };
         }
       );
