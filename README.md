@@ -39,7 +39,7 @@ installs on first use):
 cargo run --release
 ```
 
-Then [install the plugin](plugin/README.md) in Vesktop and click **Collect friend graph** in its
+Then [install the plugin](plugin/README.md) in Vesktop and click **Collect new friends** in its
 settings. The app listens on `127.0.0.1:7331`; set `DISCHOUND_PORT` to use another port and set the
 same port in the plugin.
 

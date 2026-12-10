@@ -49,10 +49,12 @@ After updating Vencord or this plugin, copy the folder again and rerun `pnpm bui
 ## Collecting
 
 1. Start the Dischound app first.
-2. In Vesktop, open the Dischound plugin settings and click **Collect friend graph**. If the **VencordToolbox** plugin is enabled, the same action is in its toolbox menu.
-3. The graph fills in live in Dischound as friends are collected. Click **Stop** to cancel.
+2. In Vesktop, open the Dischound plugin settings and click **Collect new friends** or **Collect all friends**. If the **VencordToolbox** plugin is enabled, the same actions are in its toolbox menu.
+   - **Collect new friends** keeps everyone Dischound already has and collects only the friends it is missing, so it also continues a stopped collection.
+   - **Collect all friends** collects everyone again, refreshing mutual friends and servers.
+3. The graph fills in live in Dischound as friends are collected. Click **Stop** to cancel at any time, including while Discord is rate limiting requests.
 
 Settings:
 
 - **Port**: the port the Dischound app listens on (default `7331`).
-- **Request delay**: milliseconds between profile requests (default `1200`). Lower values are faster but get rate limited more often; rate limits are waited out automatically.
+- **Request delay**: milliseconds between profile requests (default `1200`). After each rate limit the delay doubles for the rest of the collection, up to 10 seconds, and the settings show a countdown while the rate limit is waited out.

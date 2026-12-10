@@ -16,6 +16,8 @@ const Native = VencordNative.pluginHelpers.Dischound as PluginNative<typeof impo
 const logger = new Logger("Dischound");
 
 const FRIENDS_PER_SEND = 5;
+const DEFAULT_RETRY_MS = 5_000;
+const MAX_DELAY_MS = 10_000;
 
 interface GraphNode {
     id: string;
@@ -37,11 +39,14 @@ interface Payload {
     progress: { done: number; total: number; stopped?: boolean; };
 }
 
+type Scope = "new" | "all";
+
 interface Run {
-    cancelled: boolean;
+    controller: AbortController;
     done: number;
     total: number;
-    endPause: (() => void) | null;
+    delay: number;
+    rateLimitedUntil: number | null;
 }
 
 let activeRun: Run | null = null;
@@ -53,19 +58,27 @@ function notifyStatus() {
 
 function statusText(): string {
     if (!activeRun) return "Not collecting.";
-    if (activeRun.cancelled) return "Stopping…";
+    if (activeRun.controller.signal.aborted) return "Stopping…";
+    if (activeRun.rateLimitedUntil !== null) {
+        const seconds = Math.max(1, Math.ceil((activeRun.rateLimitedUntil - Date.now()) / 1000));
+        return `Discord is limiting requests. Continuing with friend ${activeRun.done + 1} of ${activeRun.total} in ${seconds} s…`;
+    }
     return `Collecting friend ${activeRun.done} of ${activeRun.total}…`;
 }
 
-function pause(run: Run, ms: number): Promise<void> {
+function pause(signal: AbortSignal, ms: number): Promise<void> {
     const { promise, resolve } = Promise.withResolvers<void>();
+    if (signal.aborted) {
+        resolve();
+        return promise;
+    }
     const finish = () => {
         clearTimeout(timer);
-        run.endPause = null;
+        signal.removeEventListener("abort", finish);
         resolve();
     };
     const timer = setTimeout(finish, ms);
-    run.endPause = finish;
+    signal.addEventListener("abort", finish, { once: true });
     return promise;
 }
 
@@ -86,40 +99,93 @@ function collectServers(): Record<string, GraphServer> {
     return servers;
 }
 
-interface ProfileResponse {
+interface Profile {
     user?: { username?: string; global_name?: string | null; avatar?: string | null; };
     mutual_friends?: { id: string; }[];
     mutual_guilds?: { id: string; nick?: string | null; }[];
 }
 
+interface ProfileResponse {
+    body?: Profile;
+}
+
 interface RestError {
     status?: number;
+    retryAfter?: number;
     body?: { retry_after?: number; };
 }
 
-async function fetchProfile(run: Run, id: string): Promise<ProfileResponse> {
-    while (true) {
+function retryDelay(error: RestError): number {
+    const seconds = error.body?.retry_after ?? error.retryAfter;
+    return typeof seconds === "number" && seconds > 0 ? seconds * 1000 : DEFAULT_RETRY_MS;
+}
+
+function slowDown(run: Run) {
+    if (run.delay < MAX_DELAY_MS) run.delay = Math.min(MAX_DELAY_MS, Math.max(1_000, run.delay * 2));
+}
+
+async function fetchProfile(run: Run, id: string): Promise<Profile | null> {
+    const { signal } = run.controller;
+    while (!signal.aborted) {
+        const request = {
+            url: `/users/${id}/profile`,
+            query: { with_mutual_guilds: true, with_mutual_friends: true },
+            signal,
+            failImmediatelyWhenRateLimited: true
+        };
         try {
-            const { body } = await RestAPI.get({
-                url: `/users/${id}/profile`,
-                query: { with_mutual_guilds: true, with_mutual_friends: true }
-            });
-            return body ?? {};
+            const response: ProfileResponse = await RestAPI.get(request);
+            return response.body ?? {};
         } catch (e) {
+            if (signal.aborted) return null;
             const error = e as RestError | undefined;
-            if (error?.status === 429 && !run.cancelled) {
-                const seconds = Number(error.body?.retry_after);
-                const waitMs = (Number.isFinite(seconds) && seconds > 0 ? seconds : 5) * 1000;
-                logger.info(`Rate limited, waiting ${waitMs} ms`);
-                await pause(run, waitMs + 250);
-                if (run.cancelled) return {};
-                continue;
+            if (error?.status !== 429) {
+                logger.warn(`Could not load profile for ${id}`, e);
+                return null;
             }
 
-            logger.warn(`Could not load profile for ${id}`, e);
-            return {};
+            const waitMs = retryDelay(error);
+            slowDown(run);
+            logger.info(`Rate limited, waiting ${waitMs} ms, then ${run.delay} ms between requests`);
+            run.rateLimitedUntil = Date.now() + waitMs;
+            notifyStatus();
+            await pause(signal, waitMs);
+            run.rateLimitedUntil = null;
+            notifyStatus();
         }
     }
+    return null;
+}
+
+function toNode(id: string, profile: Profile): GraphNode {
+    const user = UserStore.getUser(id);
+    const username = user?.username ?? profile.user?.username ?? id;
+    return {
+        id,
+        username,
+        display_name: user?.globalName ?? profile.user?.global_name ?? username,
+        avatar: avatarUrl(id, user ? user.avatar : profile.user?.avatar),
+        mutuals: (profile.mutual_friends ?? []).map(friend => friend.id),
+        guilds: (profile.mutual_guilds ?? []).map(guild => ({ id: guild.id, nick: guild.nick ?? null }))
+    };
+}
+
+function withCurrentUser(node: GraphNode): GraphNode {
+    const user = UserStore.getUser(node.id);
+    if (!user) return node;
+    return {
+        ...node,
+        username: user.username,
+        display_name: user.globalName ?? user.username,
+        avatar: avatarUrl(node.id, user.avatar)
+    };
+}
+
+async function loadCollected(friendIds: Set<string>): Promise<GraphNode[]> {
+    const result = await Native.loadGraph(settings.store.port);
+    if (!result.ok) throw new Error(result.error);
+    const snapshot = JSON.parse(result.json) as { nodes?: GraphNode[]; };
+    return (snapshot.nodes ?? []).filter(node => friendIds.has(node.id)).map(withCurrentUser);
 }
 
 async function send(payload: Payload) {
@@ -127,7 +193,7 @@ async function send(payload: Payload) {
     if (!result.ok) throw new Error(result.error);
 }
 
-async function collectFriendGraph() {
+async function collectFriendGraph(scope: Scope) {
     if (activeRun) {
         showToast({ text: "Already collecting your friend graph." });
         return;
@@ -139,7 +205,14 @@ async function collectFriendGraph() {
         return;
     }
 
-    const run: Run = { cancelled: false, done: 0, total: friendIds.length, endPause: null };
+    const run: Run = {
+        controller: new AbortController(),
+        done: 0,
+        total: friendIds.length,
+        delay: settings.store.requestDelay,
+        rateLimitedUntil: null
+    };
+    const { signal } = run.controller;
     activeRun = run;
     notifyStatus();
 
@@ -148,39 +221,39 @@ async function collectFriendGraph() {
         servers: collectServers(),
         progress: { done: 0, total: run.total }
     };
+    let failed = 0;
 
     try {
+        if (scope === "new") payload.nodes = await loadCollected(new Set(friendIds));
+        const collected = new Set(payload.nodes.map(node => node.id));
+        const pending = friendIds.filter(id => !collected.has(id));
+        run.done = run.total - pending.length;
+        payload.progress = { done: run.done, total: run.total };
+        notifyStatus();
         await send(payload);
-        showToast({ text: `Sending ${run.total} friends to Dischound…` });
 
-        let shownQuarter = 0;
-        for (const id of friendIds) {
-            if (run.cancelled) break;
-            if (run.done > 0) {
-                await pause(run, settings.store.requestDelay);
-                if (run.cancelled) break;
-            }
+        if (pending.length === 0) {
+            showToast({ text: "No new friends to collect.", variant: "success" });
+            return;
+        }
+        showToast({ text: `Collecting ${pending.length} of ${run.total} friends…` });
+
+        let shownQuarter = Math.floor(run.done * 4 / run.total);
+        for (const [index, id] of pending.entries()) {
+            if (index > 0) await pause(signal, run.delay);
+            if (signal.aborted) break;
 
             const profile = await fetchProfile(run, id);
-            if (run.cancelled) break;
+            if (signal.aborted) break;
 
-            const user = UserStore.getUser(id);
-            const username = user?.username ?? profile.user?.username ?? id;
-
-            payload.nodes.push({
-                id,
-                username,
-                display_name: user?.globalName ?? profile.user?.global_name ?? username,
-                avatar: avatarUrl(id, user ? user.avatar : profile.user?.avatar),
-                mutuals: (profile.mutual_friends ?? []).map(friend => friend.id),
-                guilds: (profile.mutual_guilds ?? []).map(guild => ({ id: guild.id, nick: guild.nick ?? null }))
-            });
+            if (profile) payload.nodes.push(toNode(id, profile));
+            else failed++;
 
             run.done++;
             payload.progress = { done: run.done, total: run.total };
             notifyStatus();
 
-            if (run.done === run.total || run.done % FRIENDS_PER_SEND === 0)
+            if (run.done === run.total || (index + 1) % FRIENDS_PER_SEND === 0)
                 await send(payload);
 
             const quarter = Math.floor(run.done * 4 / run.total);
@@ -190,8 +263,10 @@ async function collectFriendGraph() {
             }
         }
 
-        if (run.cancelled) {
+        if (signal.aborted) {
             showToast({ text: `Stopped after ${run.done} of ${run.total} friends.` });
+        } else if (failed > 0) {
+            showToast({ text: `Sent ${run.total - failed} friends to Dischound. ${failed} could not be loaded; collect new friends to try them again.` });
         } else {
             showToast({ text: `Sent ${run.total} friends to Dischound.`, variant: "success" });
         }
@@ -213,26 +288,34 @@ function stopCollecting() {
         showToast({ text: "Not collecting right now." });
         return;
     }
-    activeRun.cancelled = true;
-    activeRun.endPause?.();
+    activeRun.controller.abort();
     notifyStatus();
 }
 
 function CollectControls() {
     const [status, setStatus] = useState(statusText);
+    const [collecting, setCollecting] = useState(activeRun !== null);
 
     useEffect(() => {
-        const listener = () => setStatus(statusText());
+        const listener = () => {
+            setStatus(statusText());
+            setCollecting(activeRun !== null);
+        };
         statusListeners.add(listener);
-        return () => void statusListeners.delete(listener);
+        const timer = setInterval(listener, 1000);
+        return () => {
+            statusListeners.delete(listener);
+            clearInterval(timer);
+        };
     }, []);
 
     return (
         <Flex flexDirection="column" gap="0.5em">
             <Paragraph>{status}</Paragraph>
             <Flex gap="0.5em">
-                <Button onClick={() => void collectFriendGraph()}>Collect friend graph</Button>
-                <Button variant="dangerSecondary" onClick={stopCollecting}>Stop</Button>
+                <Button disabled={collecting} onClick={() => void collectFriendGraph("new")}>Collect new friends</Button>
+                <Button variant="secondary" disabled={collecting} onClick={() => void collectFriendGraph("all")}>Collect all friends</Button>
+                <Button variant="dangerSecondary" disabled={!collecting} onClick={stopCollecting}>Stop</Button>
             </Flex>
         </Flex>
     );
@@ -247,7 +330,7 @@ const settings = definePluginSettings({
     },
     requestDelay: {
         type: OptionType.NUMBER,
-        description: "Delay between profile requests in milliseconds (lower is faster but more likely to be rate limited)",
+        description: "Delay between profile requests in milliseconds; it doubles after each rate limit, up to 10 seconds",
         default: 1200,
         isValid: (value: number) => Number.isFinite(value) && value >= 0 || "Enter a number of 0 or more"
     },
@@ -264,14 +347,12 @@ export default definePlugin({
     settings,
 
     toolboxActions: {
-        "Collect friend graph": () => void collectFriendGraph(),
+        "Collect new friends": () => void collectFriendGraph("new"),
+        "Collect all friends": () => void collectFriendGraph("all"),
         "Stop collecting": stopCollecting
     },
 
     stop() {
-        if (activeRun) {
-            activeRun.cancelled = true;
-            activeRun.endPause?.();
-        }
+        activeRun?.controller.abort();
     }
 });
