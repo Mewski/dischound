@@ -27,7 +27,7 @@ const USER_AGENT: &str = concat!("Dischound/", env!("CARGO_PKG_VERSION"));
 fn main() {
     let saved = storage::load();
     let (snapshot_sender, snapshot_receiver) = async_channel::unbounded();
-    let listener_error = ingest::listen(snapshot_sender)
+    let listener_error = ingest::listen(saved.snapshot.as_ref(), snapshot_sender)
         .err()
         .map(SharedString::from);
 

@@ -1,4 +1,8 @@
-use std::{io::Read as _, net::SocketAddr, thread};
+use std::{
+    io::{Cursor, Read as _},
+    net::SocketAddr,
+    thread,
+};
 
 use tiny_http::{Header, Method, Response, Server};
 
@@ -8,9 +12,10 @@ const DEFAULT_PORT: u16 = 7331;
 const PORT_VARIABLE: &str = "DISCHOUND_PORT";
 const PATH: &str = "/api/ingest";
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+const EMPTY_SNAPSHOT: &[u8] = br#"{"nodes":[]}"#;
 const CORS_HEADERS: [(&str, &str); 3] = [
     ("Access-Control-Allow-Origin", "*"),
-    ("Access-Control-Allow-Methods", "POST, OPTIONS"),
+    ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
     ("Access-Control-Allow-Headers", "Content-Type"),
 ];
 
@@ -22,7 +27,10 @@ fn port() -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
-pub fn listen(snapshot_sender: async_channel::Sender<Snapshot>) -> Result<SocketAddr, String> {
+pub fn listen(
+    saved: Option<&Snapshot>,
+    snapshot_sender: async_channel::Sender<Snapshot>,
+) -> Result<SocketAddr, String> {
     let port = port();
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let server = Server::http(addr).map_err(|error| {
@@ -38,6 +46,7 @@ pub fn listen(snapshot_sender: async_channel::Sender<Snapshot>) -> Result<Socket
             format!("Couldn’t listen on port {port}: {error}")
         }
     })?;
+    let mut current = saved.and_then(|snapshot| serde_json::to_vec(snapshot).ok());
 
     thread::Builder::new()
         .name("ingest".into())
@@ -45,8 +54,14 @@ pub fn listen(snapshot_sender: async_channel::Sender<Snapshot>) -> Result<Socket
             for mut request in server.incoming_requests() {
                 let response = match (request.method(), request.url()) {
                     (Method::Options, _) => Response::from_string("").with_status_code(204),
+                    (Method::Get, PATH) => {
+                        json_response(current.clone().unwrap_or_else(|| EMPTY_SNAPSHOT.to_vec()))
+                    }
                     (Method::Post, PATH) => match read_snapshot(&mut request) {
-                        Ok(snapshot) => {
+                        Ok((snapshot, body)) => {
+                            if snapshot.has_friends() {
+                                current = Some(body);
+                            }
                             if snapshot_sender.send_blocking(snapshot).is_err() {
                                 return;
                             }
@@ -64,14 +79,24 @@ pub fn listen(snapshot_sender: async_channel::Sender<Snapshot>) -> Result<Socket
     Ok(addr)
 }
 
-fn read_snapshot(request: &mut tiny_http::Request) -> Result<Snapshot, String> {
+fn read_snapshot(request: &mut tiny_http::Request) -> Result<(Snapshot, Vec<u8>), String> {
     let mut body = Vec::new();
     request
         .as_reader()
         .take(MAX_BODY_BYTES)
         .read_to_end(&mut body)
         .map_err(|error| format!("could not read the request body: {error}"))?;
-    serde_json::from_slice(&body).map_err(|error| format!("could not parse the snapshot: {error}"))
+    let snapshot = serde_json::from_slice(&body)
+        .map_err(|error| format!("could not parse the snapshot: {error}"))?;
+    Ok((snapshot, body))
+}
+
+fn json_response(body: Vec<u8>) -> Response<Cursor<Vec<u8>>> {
+    let response = Response::from_data(body);
+    match Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]) {
+        Ok(header) => response.with_header(header),
+        Err(()) => response,
+    }
 }
 
 fn with_cors<R: std::io::Read>(response: Response<R>) -> Response<R> {

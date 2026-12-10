@@ -127,8 +127,7 @@ impl Workspace {
 
     fn receive(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         self.status.progress = snapshot.progress;
-        let has_friends = !snapshot.nodes.is_empty();
-        if has_friends {
+        if snapshot.has_friends() {
             self.collected_at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()

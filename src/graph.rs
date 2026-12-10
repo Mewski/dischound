@@ -13,6 +13,12 @@ pub struct Snapshot {
     pub progress: Option<Progress>,
 }
 
+impl Snapshot {
+    pub fn has_friends(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SnapshotFriend {
     pub id: String,
