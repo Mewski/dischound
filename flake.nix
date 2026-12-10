@@ -3,8 +3,8 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
+    fenix = {
+      url = "github:nix-community/fenix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -13,7 +13,7 @@
     {
       self,
       nixpkgs,
-      rust-overlay,
+      fenix,
     }:
     let
       inherit (nixpkgs) lib;
@@ -22,18 +22,13 @@
         "aarch64-linux"
         "aarch64-darwin"
       ];
-      forEachSystem =
-        build:
-        lib.genAttrs systems (
-          system:
-          build (
-            import nixpkgs {
-              inherit system;
-              overlays = [ rust-overlay.overlays.default ];
-            }
-          )
-        );
-      toolchainFor = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      forEachSystem = build: lib.genAttrs systems (system: build nixpkgs.legacyPackages.${system});
+      toolchainFor =
+        pkgs:
+        fenix.packages.${pkgs.stdenv.hostPlatform.system}.fromToolchainFile {
+          file = ./rust-toolchain.toml;
+          sha256 = "sha256-MFHoWVcPZKjFrLnQnodCXbUsfZcofGfo9tV9fTTvklg=";
+        };
       linuxLibrariesFor =
         pkgs:
         lib.optionals pkgs.stdenv.hostPlatform.isLinux (
