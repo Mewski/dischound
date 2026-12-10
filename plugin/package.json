@@ -1,0 +1,9 @@
+{
+    "name": "dischound-plugin",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "check": "bun scripts/check.ts",
+        "fix": "bun scripts/check.ts --fix"
+    }
+}
